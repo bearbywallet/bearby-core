@@ -24,6 +24,7 @@ pub enum Address {
     Secp256k1Bitcoin(Vec<u8>),          // Bitcoin (UTF-8 encoded address string)
     Secp256k1Tron([u8; ADDR_LEN]),      // Tron
     Ed25519Solana(Pubkey),              // Solana
+    Ed25519Monero(Vec<u8>),             // Monero (UTF-8 encoded Base58 MoneroAddress)
 }
 
 impl Address {
@@ -43,7 +44,49 @@ impl Address {
             Address::Secp256k1Bitcoin(data) => String::from_utf8(data.clone()).unwrap_or_default(),
             Address::Secp256k1Tron(bytes) => Self::tron_to_base58check(bytes),
             Address::Ed25519Solana(pubkey) => pubkey.to_string(),
+            Address::Ed25519Monero(data) => String::from_utf8(data.clone()).unwrap_or_default(),
         }
+    }
+
+    pub fn from_monero_address(addr: &str) -> Result<Self> {
+        let parsed = monero_address::MoneroAddress::from_str_with_unchecked_network(addr)
+            .map_err(|e| AddressError::InvalidMoneroAddress(e.to_string()))?;
+        Ok(Self::Ed25519Monero(parsed.to_string().into_bytes()))
+    }
+
+    pub fn is_monero_address(addr: &str) -> bool {
+        addr.len() >= 95
+            && monero_address::MoneroAddress::from_str_with_unchecked_network(addr).is_ok()
+    }
+
+    pub fn to_monero_addr(&self) -> Result<monero_address::MoneroAddress> {
+        match self {
+            Address::Ed25519Monero(data) => {
+                let s = String::from_utf8(data.clone())
+                    .map_err(|e| AddressError::InvalidMoneroAddress(e.to_string()))?;
+                monero_address::MoneroAddress::from_str_with_unchecked_network(&s)
+                    .map_err(|e| AddressError::InvalidMoneroAddress(e.to_string()))
+            }
+            _ => Err(AddressError::InvalidAddressType),
+        }
+    }
+
+    pub fn get_monero_network(&self) -> Result<monero_address::Network> {
+        Ok(self.to_monero_addr()?.network())
+    }
+
+    pub fn re_encode_monero_network(
+        &self,
+        new_network: monero_address::Network,
+    ) -> Result<Self> {
+        let parsed = self.to_monero_addr()?;
+        let re_encoded = monero_address::MoneroAddress::new(
+            new_network,
+            *parsed.kind(),
+            parsed.spend(),
+            parsed.view(),
+        );
+        Ok(Self::Ed25519Monero(re_encoded.to_string().into_bytes()))
     }
 
     pub fn from_solana_address(addr: &str) -> Result<Self> {
@@ -63,6 +106,10 @@ impl Address {
 
         if addr.starts_with("0x") {
             return Self::from_eth_address(addr);
+        }
+
+        if Self::is_monero_address(addr) {
+            return Self::from_monero_address(addr);
         }
 
         if Self::is_tron_address(addr) {
@@ -217,6 +264,7 @@ impl Address {
             Address::Secp256k1Keccak256(_) => DerivationPath::BIP44_PURPOSE,
             Address::Secp256k1Tron(_) => DerivationPath::BIP44_PURPOSE,
             Address::Ed25519Solana(_) => DerivationPath::BIP44_PURPOSE,
+            Address::Ed25519Monero(_) => DerivationPath::BIP44_PURPOSE,
             Address::Secp256k1Bitcoin(_) => self
                 .get_bitcoin_address_type()
                 .map(DerivationPath::bip_from_address_type)
@@ -329,6 +377,23 @@ impl Address {
                 Ok(Self::Secp256k1Tron(addr.into()))
             }
             PubKey::Ed25519Solana(pk) => Ok(Self::Ed25519Solana(*pk)),
+            PubKey::Ed25519Monero((spend, view, net_byte)) => {
+                let network = crypto::monero_seed_utils::monero_network_from_byte(*net_byte)
+                    .map_err(AddressError::InvalidMoneroAddress)?;
+                let spend_point = monero_oxide::ed25519::CompressedPoint::from(*spend)
+                    .decompress()
+                    .ok_or(AddressError::InvalidPubKey)?;
+                let view_point = monero_oxide::ed25519::CompressedPoint::from(*view)
+                    .decompress()
+                    .ok_or(AddressError::InvalidPubKey)?;
+                let addr = monero_address::MoneroAddress::new(
+                    network,
+                    monero_address::AddressType::Legacy,
+                    spend_point,
+                    view_point,
+                );
+                Ok(Self::Ed25519Monero(addr.to_string().into_bytes()))
+            }
         }
     }
 
@@ -339,6 +404,7 @@ impl Address {
             Address::Secp256k1Bitcoin(_) => 2,
             Address::Ed25519Solana(_) => 3,
             Address::Secp256k1Tron(_) => 4,
+            Address::Ed25519Monero(_) => 5,
         }
     }
 
@@ -355,6 +421,7 @@ impl Address {
             Address::Secp256k1Bitcoin(v) => v,
             Address::Secp256k1Tron(v) => v,
             Address::Ed25519Solana(v) => v.as_ref(),
+            Address::Ed25519Monero(v) => v,
         }
     }
 
@@ -381,6 +448,7 @@ impl Address {
             Address::Secp256k1Bitcoin(_) => Err(AddressError::InvalidAddressType),
             Address::Secp256k1Tron(_) => Err(AddressError::InvalidAddressType),
             Address::Ed25519Solana(_) => Err(AddressError::InvalidAddressType),
+            Address::Ed25519Monero(_) => Err(AddressError::InvalidAddressType),
         }
     }
 
@@ -391,6 +459,7 @@ impl Address {
             Address::Secp256k1Bitcoin(_) => Err(AddressError::InvalidAddressType),
             Address::Secp256k1Tron(_) => Err(AddressError::InvalidAddressType),
             Address::Ed25519Solana(_) => Err(AddressError::InvalidAddressType),
+            Address::Ed25519Monero(_) => Err(AddressError::InvalidAddressType),
         }
     }
 }
@@ -409,6 +478,7 @@ impl std::fmt::Display for Address {
             Self::Secp256k1Bitcoin(_) => write!(f, "{}", self.auto_format()),
             Self::Secp256k1Tron(bytes) => write!(f, "{}", Self::tron_to_base58check(bytes)),
             Self::Ed25519Solana(pubkey) => write!(f, "{pubkey}"),
+            Self::Ed25519Monero(_) => write!(f, "{}", self.auto_format()),
         }
     }
 }
@@ -427,6 +497,7 @@ impl std::fmt::Debug for Address {
             Self::Secp256k1Bitcoin(_) => write!(f, "{}", self.auto_format()),
             Self::Secp256k1Tron(bytes) => write!(f, "{}", Self::tron_to_base58check(bytes)),
             Self::Ed25519Solana(pubkey) => write!(f, "{pubkey}"),
+            Self::Ed25519Monero(_) => write!(f, "{}", self.auto_format()),
         }
     }
 }
@@ -439,6 +510,7 @@ impl Hash for Address {
             Address::Secp256k1Bitcoin(_) => 2u8.hash(state),
             Address::Ed25519Solana(_) => 3u8.hash(state),
             Address::Secp256k1Tron(_) => 4u8.hash(state),
+            Address::Ed25519Monero(_) => 5u8.hash(state),
         }
 
         self.as_ref().hash(state);
@@ -521,6 +593,10 @@ impl TryFrom<&[u8]> for Address {
                     .map_err(|_| AddressError::InvalidLength)?;
                 Ok(Address::Secp256k1Tron(key_data))
             }
+            5 => {
+                let addr_bytes = slice[1..].to_vec();
+                Ok(Address::Ed25519Monero(addr_bytes))
+            }
             _ => Err(AddressError::InvalidKeyType),
         }
     }
@@ -534,6 +610,7 @@ impl AsRef<[u8]> for Address {
             Address::Secp256k1Bitcoin(data) => data,
             Address::Secp256k1Tron(data) => data,
             Address::Ed25519Solana(data) => data.as_ref(),
+            Address::Ed25519Monero(data) => data,
         }
     }
 }
@@ -997,5 +1074,78 @@ mod tests {
         let recovered: Address = serde_json::from_str(&json).unwrap();
         assert_eq!(addr, recovered);
         assert_eq!(recovered.auto_format(), addr_str);
+    }
+
+    #[test]
+    fn test_monero_address_parsing_and_no_false_positives() {
+        use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+        use monero_address::{AddressType, MoneroAddress, Network as MoneroNetwork};
+        use monero_oxide::ed25519::Point;
+
+        let base = Point::from(ED25519_BASEPOINT_POINT);
+        let testnet_canonical =
+            MoneroAddress::new(MoneroNetwork::Testnet, AddressType::Legacy, base, base).to_string();
+        let mainnet_canonical =
+            MoneroAddress::new(MoneroNetwork::Mainnet, AddressType::Legacy, base, base).to_string();
+        let stagenet_canonical =
+            MoneroAddress::new(MoneroNetwork::Stagenet, AddressType::Legacy, base, base)
+                .to_string();
+        let stagenet_sub =
+            MoneroAddress::new(MoneroNetwork::Stagenet, AddressType::Subaddress, base, base)
+                .to_string();
+        let testnet_sub =
+            MoneroAddress::new(MoneroNetwork::Testnet, AddressType::Subaddress, base, base)
+                .to_string();
+
+        assert_eq!(stagenet_canonical.len(), 95);
+        assert_eq!(testnet_canonical.len(), 95);
+        assert!(testnet_canonical.starts_with('9'));
+        assert!(mainnet_canonical.starts_with('4'));
+        assert!(stagenet_canonical.starts_with('5'));
+        assert!(stagenet_sub.starts_with('7'));
+        assert!(testnet_sub.starts_with('B'));
+
+        for (raw, expected_net) in [
+            (&testnet_canonical, MoneroNetwork::Testnet),
+            (&mainnet_canonical, MoneroNetwork::Mainnet),
+            (&stagenet_canonical, MoneroNetwork::Stagenet),
+            (&stagenet_sub, MoneroNetwork::Stagenet),
+            (&testnet_sub, MoneroNetwork::Testnet),
+        ] {
+            let parsed = Address::from_str_hex(raw).expect("monero addr parses");
+            assert!(matches!(parsed, Address::Ed25519Monero(_)));
+            assert_eq!(parsed.prefix_type(), 5);
+            assert_eq!(parsed.auto_format(), *raw);
+            assert_eq!(parsed.get_monero_network().unwrap(), expected_net);
+
+            let bytes = parsed.to_bytes();
+            assert_eq!(bytes[0], 5u8);
+            let roundtrip: Address = bytes.as_slice().try_into().unwrap();
+            assert_eq!(roundtrip, parsed);
+
+            let json = serde_json::to_string(&parsed).unwrap();
+            let serde_rt: Address = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_rt, parsed);
+        }
+
+        // Re-encoding preserves spend/view keys while switching network tag.
+        let main_addr = Address::from_str_hex(&mainnet_canonical).unwrap();
+        let reencoded_stage = main_addr
+            .re_encode_monero_network(MoneroNetwork::Stagenet)
+            .unwrap();
+        assert_eq!(reencoded_stage.auto_format(), stagenet_canonical);
+        let reencoded = main_addr
+            .re_encode_monero_network(MoneroNetwork::Testnet)
+            .unwrap();
+        assert_eq!(reencoded.auto_format(), testnet_canonical);
+
+        // Ensure zero false positives on non-Monero addresses.
+        assert!(!Address::is_monero_address("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"));
+        assert!(!Address::is_monero_address("tb1pmfr3p9j00pfxjh0zmgp99y8zftmd3s5pmedqhyptwy6lm87hf5ssk79hv2"));
+        assert!(!Address::is_monero_address("1QJVDzdqb1VpbDK7uDeyVXy9mR27CJiyhY"));
+        assert!(!Address::is_monero_address("9tKf8Q98FsGKJiM4oqMnTxmYH3fU2qJzSwzc76vgzyBT"));
+        assert!(!Address::is_monero_address("TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL"));
+        assert!(!Address::is_monero_address("0xf06686B5Eb5cAe38c09f12412B729045647E74e3"));
+        assert!(!Address::is_monero_address("zil1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9yf6pz"));
     }
 }

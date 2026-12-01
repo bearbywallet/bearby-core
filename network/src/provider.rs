@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::btc::BtcOperations;
 use crate::common::Provider;
 use crate::evm::{EvmOperations, RequiredTxParams};
+use crate::monero::MoneroOperations;
 use crate::solana::SolanaOperations;
 use crate::tron::TronOperations;
 use crate::Result;
@@ -69,6 +70,7 @@ impl NetworkProvider {
             slip44::BITCOIN => self.btc_get_current_block_number().await,
             slip44::TRON => self.tron_get_current_block_number().await,
             slip44::SOLANA => self.solana_get_current_block_number().await,
+            slip44::MONERO => self.monero_get_current_block_number().await,
             _ => Err(NetworkErrors::RPCError(format!(
                 "Unsupported network: {}",
                 self.config.name
@@ -82,6 +84,7 @@ impl NetworkProvider {
             slip44::BITCOIN => self.btc_estimate_block_time().await,
             slip44::TRON => self.tron_estimate_block_time().await,
             slip44::SOLANA => self.solana_estimate_block_time().await,
+            slip44::MONERO => self.monero_estimate_block_time().await,
             _ => Err(NetworkErrors::RPCError(format!(
                 "Unsupported network: {}",
                 self.config.name
@@ -99,6 +102,7 @@ impl NetworkProvider {
             }
             slip44::BITCOIN => self.btc_update_transactions_receipt(txns).await,
             slip44::SOLANA => self.solana_update_transactions_receipt(txns).await,
+            slip44::MONERO => self.monero_update_transactions_receipt(txns).await,
             _ => Err(NetworkErrors::RPCError(format!(
                 "Unsupported network: {}",
                 self.config.name
@@ -121,6 +125,7 @@ impl NetworkProvider {
             slip44::BITCOIN => self.btc_estimate_params_batch(tx).await,
             slip44::TRON => self.tron_estimate_params_batch(tx, sender).await,
             slip44::SOLANA => self.solana_estimate_params_batch(tx, sender).await,
+            slip44::MONERO => self.monero_estimate_params_batch(tx).await,
             _ => Err(NetworkErrors::RPCError(format!(
                 "Unsupported network: {}",
                 self.config.slip_44
@@ -151,6 +156,7 @@ impl NetworkProvider {
             slip44::BITCOIN => self.btc_broadcast_signed_transactions(txns).await,
             slip44::TRON => self.tron_broadcast_signed_transactions(txns).await,
             slip44::SOLANA => self.solana_broadcast_signed_transactions(txns).await,
+            slip44::MONERO => self.monero_broadcast_signed_transactions(txns).await,
             _ => Err(NetworkErrors::RPCError(format!(
                 "Unsupported network: {}",
                 self.config.name
@@ -182,6 +188,9 @@ impl NetworkProvider {
             }
             slip44::BITCOIN => Err(NetworkErrors::RPCError(
                 "Bitcoin does not support tokens".to_string(),
+            )),
+            slip44::MONERO => Err(NetworkErrors::RPCError(
+                "Monero does not support tokens".to_string(),
             )),
             slip44::SOLANA => self.solana_ftoken_meta(contract, accounts).await,
             _ => Err(NetworkErrors::RPCError(format!(

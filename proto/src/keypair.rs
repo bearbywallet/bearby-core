@@ -45,6 +45,16 @@ pub enum KeyPair {
     ),
     Secp256k1Tron(([u8; PUB_KEY_SIZE], [u8; SECRET_KEY_SIZE])),
     Ed25519Solana(([u8; ED25519_PUB_KEY_SIZE], [u8; SECRET_KEY_SIZE])),
+    /// (pub_spend, pub_view, priv_spend, priv_view, network_byte)
+    Ed25519Monero(
+        (
+            [u8; ED25519_PUB_KEY_SIZE],
+            [u8; ED25519_PUB_KEY_SIZE],
+            [u8; SECRET_KEY_SIZE],
+            [u8; SECRET_KEY_SIZE],
+            u8,
+        ),
+    ),
 }
 
 impl Zeroize for KeyPair {
@@ -69,6 +79,12 @@ impl Zeroize for KeyPair {
             KeyPair::Ed25519Solana((pk, sk)) => {
                 pk.zeroize();
                 sk.zeroize();
+            }
+            KeyPair::Ed25519Monero((pub_s, pub_v, priv_s, priv_v, _)) => {
+                pub_s.zeroize();
+                pub_v.zeroize();
+                priv_s.zeroize();
+                priv_v.zeroize();
             }
         }
     }
@@ -101,6 +117,26 @@ impl KeyPair {
         Ok(Self::Secp256k1Tron(keys))
     }
 
+    pub fn gen_monero(network: monero_address::Network) -> Result<Self> {
+        use rand_core_06::RngCore as _;
+        let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+        rand_core_06::OsRng.fill_bytes(raw.as_mut());
+        let (priv_s, priv_v, pub_s, pub_v) =
+            crypto::monero_seed_utils::derive_monero_keys_from_raw_seed(&raw);
+        let net_byte = crypto::monero_seed_utils::monero_network_to_byte(network);
+        Ok(Self::Ed25519Monero((pub_s, pub_v, *priv_s, *priv_v, net_byte)))
+    }
+
+    pub fn to_monero(self, network: monero_address::Network) -> Self {
+        let net_byte = crypto::monero_seed_utils::monero_network_to_byte(network);
+        match self {
+            Self::Ed25519Monero((pub_s, pub_v, priv_s, priv_v, _)) => {
+                Self::Ed25519Monero((pub_s, pub_v, priv_s, priv_v, net_byte))
+            }
+            other => other,
+        }
+    }
+
     pub fn to_sha256(self) -> Self {
         match self {
             Self::Secp256k1Sha256(value) => Self::Secp256k1Sha256(value),
@@ -108,6 +144,7 @@ impl KeyPair {
             Self::Secp256k1Bitcoin((pk, sk, _, _)) => Self::Secp256k1Sha256((pk, sk)),
             Self::Secp256k1Tron(value) => Self::Secp256k1Sha256(value),
             Self::Ed25519Solana(value) => Self::Ed25519Solana(value),
+            Self::Ed25519Monero(value) => Self::Ed25519Monero(value),
         }
     }
 
@@ -118,6 +155,7 @@ impl KeyPair {
             Self::Secp256k1Bitcoin((pk, sk, _, _)) => Self::Secp256k1Keccak256((pk, sk)),
             Self::Secp256k1Tron(value) => Self::Secp256k1Keccak256(value),
             Self::Ed25519Solana(value) => Self::Ed25519Solana(value),
+            Self::Ed25519Monero(value) => Self::Ed25519Monero(value),
         }
     }
 
@@ -132,6 +170,7 @@ impl KeyPair {
             }
             Self::Secp256k1Tron((pk, sk)) => Self::Secp256k1Bitcoin((pk, sk, network, addr_type)),
             Self::Ed25519Solana(value) => Self::Ed25519Solana(value),
+            Self::Ed25519Monero(value) => Self::Ed25519Monero(value),
         }
     }
 
@@ -142,6 +181,7 @@ impl KeyPair {
             Self::Secp256k1Bitcoin((pk, sk, _, _)) => Self::Secp256k1Tron((pk, sk)),
             Self::Secp256k1Tron(value) => Self::Secp256k1Tron(value),
             Self::Ed25519Solana(value) => Self::Ed25519Solana(value),
+            Self::Ed25519Monero(value) => Self::Ed25519Monero(value),
         }
     }
 
@@ -211,6 +251,34 @@ impl KeyPair {
                 let (pub_key, _) = Self::from_sk_bytes(sk)?;
                 Ok(KeyPair::Secp256k1Tron((pub_key, sk)))
             }
+            SecretKey::Ed25519Monero((priv_spend, priv_view, network)) => {
+                use curve25519_dalek::{
+                    constants::ED25519_BASEPOINT_TABLE, scalar::Scalar as DalekScalar,
+                };
+                let spend_scalar =
+                    Option::<DalekScalar>::from(DalekScalar::from_canonical_bytes(priv_spend))
+                        .unwrap_or_else(|| DalekScalar::from_bytes_mod_order(priv_spend));
+                let view_scalar =
+                    Option::<DalekScalar>::from(DalekScalar::from_canonical_bytes(priv_view))
+                        .unwrap_or_else(|| DalekScalar::from_bytes_mod_order(priv_view));
+                let pub_spend = monero_oxide::ed25519::Point::from(
+                    &spend_scalar * ED25519_BASEPOINT_TABLE,
+                )
+                .compress()
+                .to_bytes();
+                let pub_view = monero_oxide::ed25519::Point::from(
+                    &view_scalar * ED25519_BASEPOINT_TABLE,
+                )
+                .compress()
+                .to_bytes();
+                Ok(KeyPair::Ed25519Monero((
+                    pub_spend,
+                    pub_view,
+                    spend_scalar.to_bytes(),
+                    view_scalar.to_bytes(),
+                    network,
+                )))
+            }
         }
     }
 
@@ -253,6 +321,21 @@ impl KeyPair {
                 )))
             }
             slip44::TRON => Ok(Self::Secp256k1Tron((pub_key, secret_key))),
+            slip44::MONERO => {
+                let (priv_s, priv_v, pub_s, pub_v) =
+                    crypto::monero_seed_utils::derive_monero_keys_from_raw_seed(&secret_key);
+                // Default to Stagenet (2) if not explicitly re-targeted via `.to_monero(net)`
+                let default_net = crypto::monero_seed_utils::monero_network_to_byte(
+                    monero_address::Network::Stagenet,
+                );
+                Ok(Self::Ed25519Monero((
+                    pub_s,
+                    pub_v,
+                    *priv_s,
+                    *priv_v,
+                    default_net,
+                )))
+            }
             _ => Err(KeyPairError::ExtendedPrivKeyDeriveError(
                 Bip329Errors::InvalidSlip44(bip49.slip44),
             )),
@@ -275,6 +358,9 @@ impl KeyPair {
             }
             KeyPair::Secp256k1Tron((_, sk)) => Ok(SecretKey::Secp256k1Tron(*sk)),
             KeyPair::Ed25519Solana((_, sk)) => Ok(SecretKey::Ed25519Solana(*sk)),
+            KeyPair::Ed25519Monero((_, _, priv_s, priv_v, net)) => {
+                Ok(SecretKey::Ed25519Monero((*priv_s, *priv_v, *net)))
+            }
         }
     }
 
@@ -287,6 +373,9 @@ impl KeyPair {
             }
             KeyPair::Secp256k1Tron((pk, _)) => Ok(PubKey::Secp256k1Tron(*pk)),
             KeyPair::Ed25519Solana((pk, _)) => Ok(PubKey::Ed25519Solana(Pubkey::from(*pk))),
+            KeyPair::Ed25519Monero((pub_s, pub_v, _, _, net)) => {
+                Ok(PubKey::Ed25519Monero((*pub_s, *pub_v, *net)))
+            }
         }
     }
 
@@ -297,6 +386,7 @@ impl KeyPair {
             KeyPair::Secp256k1Bitcoin((pk, _, _, _)) => pk,
             KeyPair::Secp256k1Tron((pk, _)) => pk,
             KeyPair::Ed25519Solana((pk, _)) => pk,
+            KeyPair::Ed25519Monero((pub_s, _, _, _, _)) => pub_s,
         }
     }
 
@@ -307,6 +397,7 @@ impl KeyPair {
             KeyPair::Secp256k1Bitcoin((_, sk, _, _)) => *sk,
             KeyPair::Secp256k1Tron((_, sk)) => *sk,
             KeyPair::Ed25519Solana((_, sk)) => *sk,
+            KeyPair::Ed25519Monero((_, _, priv_s, _, _)) => *priv_s,
         }
     }
 
@@ -359,6 +450,7 @@ impl KeyPair {
                 let sig_bytes: [u8; 64] = signing_key.sign(msg).to_bytes();
                 Ok(Signature::Ed25519Solana(sig_bytes))
             }
+            KeyPair::Ed25519Monero(_) => Err(KeyPairError::InvalidEd25519Monero),
         }
     }
 
@@ -385,6 +477,7 @@ impl KeyPair {
                 Ok(sig)
             }
             KeyPair::Ed25519Solana((_, _)) => Err(KeyPairError::InvalidEd25519Solana),
+            KeyPair::Ed25519Monero(_) => Err(KeyPairError::InvalidEd25519Monero),
         }
     }
 
@@ -409,6 +502,7 @@ impl KeyPair {
             KeyPair::Secp256k1Bitcoin((_, _, _, _)) => Err(KeyPairError::InvalidSecp256k1Bitcoin),
             KeyPair::Secp256k1Tron((_, _)) => Err(KeyPairError::InvalidSecp256k1Tron),
             KeyPair::Ed25519Solana((_, _)) => Err(KeyPairError::InvalidEd25519Solana),
+            KeyPair::Ed25519Monero(_) => Err(KeyPairError::InvalidEd25519Monero),
         }
     }
 
@@ -470,6 +564,14 @@ impl KeyPair {
                 result.extend_from_slice(sk);
                 Ok(result)
             }
+            KeyPair::Ed25519Monero((pub_s, pub_v, priv_s, priv_v, net)) => {
+                let mut result = vec![6u8, *net];
+                result.extend_from_slice(pub_s);
+                result.extend_from_slice(pub_v);
+                result.extend_from_slice(priv_s);
+                result.extend_from_slice(priv_v);
+                Ok(result)
+            }
         }
     }
 
@@ -527,6 +629,25 @@ impl KeyPair {
                     .map_err(|_| KeyPairError::InvalidSecretKey)?;
 
                 Ok(KeyPair::Secp256k1Bitcoin((pk, sk, network, addr_type)))
+            }
+            6 => {
+                if bytes.len() != 2 + ED25519_PUB_KEY_SIZE * 2 + SECRET_KEY_SIZE * 2 {
+                    return Err(KeyPairError::InvalidLength);
+                }
+                let net = bytes[1];
+                let pub_s: [u8; ED25519_PUB_KEY_SIZE] = bytes[2..34]
+                    .try_into()
+                    .map_err(|_| KeyPairError::InvalidPublicKey)?;
+                let pub_v: [u8; ED25519_PUB_KEY_SIZE] = bytes[34..66]
+                    .try_into()
+                    .map_err(|_| KeyPairError::InvalidPublicKey)?;
+                let priv_s: [u8; SECRET_KEY_SIZE] = bytes[66..98]
+                    .try_into()
+                    .map_err(|_| KeyPairError::InvalidSecretKey)?;
+                let priv_v: [u8; SECRET_KEY_SIZE] = bytes[98..130]
+                    .try_into()
+                    .map_err(|_| KeyPairError::InvalidSecretKey)?;
+                Ok(KeyPair::Ed25519Monero((pub_s, pub_v, priv_s, priv_v, net)))
             }
             _ => Err(KeyPairError::InvalidKeyType),
         }

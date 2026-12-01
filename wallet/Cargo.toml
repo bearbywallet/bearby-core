@@ -17,6 +17,16 @@ rmp-serde.workspace = true
 bitcoin.workspace = true
 secp256k1 = { workspace = true }
 async-trait.workspace = true
+zeroize.workspace = true
+curve25519-dalek.workspace = true
+rand_core_06.workspace = true
+monero-oxide.workspace = true
+monero-wallet.workspace = true
+monero-address.workspace = true
+monero-interface.workspace = true
+monero-daemon-rpc.workspace = true
+polyseed.workspace = true
+monero-seed.workspace = true
 
 network = { path = "../network" }
 errors = { path = "../errors" }

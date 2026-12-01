@@ -23,6 +23,10 @@ pub trait WalletCrypto {
         &self,
         seed_bytes: &Argon2Seed,
     ) -> std::result::Result<Mnemonic<'a>, Self::Error>;
+    fn reveal_phrase_string(
+        &self,
+        seed_bytes: &Argon2Seed,
+    ) -> std::result::Result<SecretString, Self::Error>;
     fn sign_message(
         &self,
         msg: &[u8],
@@ -47,7 +51,8 @@ impl WalletCrypto for Wallet {
         match data.wallet_type {
             WalletTypes::SecretKey => {
                 let account = data.get_account(account_index)?;
-                let storage_key = usize::to_le_bytes(account.account_type.value());
+                let key_val = account.account_type.value();
+                let storage_key = usize::to_le_bytes(key_val);
                 let cipher_sk = self.storage.get(&storage_key)?;
                 let sk_bytes = keychain.decrypt(cipher_sk, &data.settings.cipher_orders)?;
                 let sk = SecretKey::from_bytes(sk_bytes.into())?;
@@ -61,6 +66,33 @@ impl WalletCrypto for Wallet {
                 }
 
                 let account = data.get_account(account_index)?;
+
+                // Handle Monero-native seeds (Polyseed / Legacy 25w) without parsing as BIP39.
+                if data.derivation_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
+                    || data.derivation_type == crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY
+                {
+                    let phrase = self.reveal_phrase_string(seed_bytes)?;
+                    let (priv_s, priv_v, pub_s, pub_v) = if data.derivation_type
+                        == crypto::monero_seed_utils::DERIVATION_POLYSEED
+                    {
+                        let (s, v, ps, pv, _) =
+                            crypto::monero_seed_utils::derive_monero_keys_from_polyseed(&phrase)
+                                .map_err(WalletErrors::BincodeError)?;
+                        (s, v, ps, pv)
+                    } else {
+                        crypto::monero_seed_utils::derive_monero_keys_from_legacy_seed(&phrase)
+                            .map_err(WalletErrors::BincodeError)?
+                    };
+                    let net = account
+                        .addr
+                        .get_monero_network()
+                        .unwrap_or(monero_address::Network::Stagenet);
+                    let net_byte = crypto::monero_seed_utils::monero_network_to_byte(net);
+                    return Ok(KeyPair::Ed25519Monero((
+                        pub_s, pub_v, *priv_s, *priv_v, net_byte,
+                    )));
+                }
+
                 let providers = NetworkProvider::load_network_configs(Arc::clone(&self.storage));
 
                 let provider = providers
@@ -101,6 +133,13 @@ impl WalletCrypto for Wallet {
                         keypair = keypair.to_bitcoin(net, addr_type);
                     }
                     Address::Ed25519Solana(_) => {}
+                    Address::Ed25519Monero(_) => {
+                        let net = account
+                            .addr
+                            .get_monero_network()
+                            .unwrap_or(monero_address::Network::Stagenet);
+                        keypair = keypair.to_monero(net);
+                    }
                 }
 
                 Ok(keypair)
@@ -135,6 +174,28 @@ impl WalletCrypto for Wallet {
                 };
 
                 Ok(m)
+            }
+            _ => Err(WalletErrors::InvalidAccountType),
+        }
+    }
+
+    fn reveal_phrase_string(&self, seed_bytes: &Argon2Seed) -> Result<SecretString> {
+        let data = self.get_wallet_data()?;
+        if data.derivation_type == crypto::monero_seed_utils::DERIVATION_BIP39 {
+            return Ok(self.reveal_mnemonic(seed_bytes)?.to_phrase());
+        }
+
+        match data.wallet_type {
+            WalletTypes::SecretPhrase((key, _)) => {
+                use zeroize::Zeroize as _;
+                let keychain = KeyChain::from_seed(seed_bytes)?;
+                let storage_key = usize::to_le_bytes(key);
+                let cipher = self.storage.get(&storage_key)?;
+                let mut decrypted = keychain.decrypt(cipher, &data.settings.cipher_orders)?;
+                let phrase = String::from_utf8(decrypted.clone())
+                    .map_err(|e| WalletErrors::BincodeError(format!("Invalid UTF-8 seed: {e}")))?;
+                decrypted.zeroize();
+                Ok(SecretString::from(phrase))
             }
             _ => Err(WalletErrors::InvalidAccountType),
         }

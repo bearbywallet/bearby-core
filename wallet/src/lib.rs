@@ -62,6 +62,16 @@ pub struct Bip39Params<'a> {
     pub chains: &'a [ChainConfig],
 }
 
+pub struct MoneroSeedParams<'a> {
+    pub proof: [u8; KEY_SIZE],
+    pub phrase: &'a SecretString,
+    pub derivation_type: u8,
+    pub indexes: &'a [(usize, String)],
+    pub wallet_name: String,
+    pub biometric_type: AuthMethod,
+    pub chain_config: &'a ChainConfig,
+}
+
 pub struct Wallet {
     storage: Arc<LocalStorage>,
     pub wallet_address: WalletAddrType,
@@ -109,6 +119,7 @@ impl Wallet {
 pub mod account;
 pub mod account_type;
 pub mod bitcoin_wallet;
+pub mod monero_wallet;
 pub mod wallet_account;
 pub mod wallet_crypto;
 pub mod wallet_data;

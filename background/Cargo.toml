@@ -20,6 +20,13 @@ sha2.workspace = true
 bs58.workspace = true
 secrecy.workspace = true
 solana-pubkey.workspace = true
+zeroize.workspace = true
+monero-oxide.workspace = true
+monero-wallet.workspace = true
+monero-address.workspace = true
+monero-interface.workspace = true
+polyseed.workspace = true
+monero-seed.workspace = true
 
 errors = { path = "../errors" }
 wallet = { path = "../wallet" }

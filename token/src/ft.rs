@@ -82,6 +82,13 @@ impl FToken {
         }
         self.addr.get_bitcoin_network().ok()
     }
+
+    pub fn monero_network(&self) -> Option<monero_address::Network> {
+        if !self.native {
+            return None;
+        }
+        self.addr.get_monero_network().ok()
+    }
 }
 
 #[cfg(test)]

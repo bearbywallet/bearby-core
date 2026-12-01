@@ -1,6 +1,6 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crypto::slip44::BITCOIN;
+use crypto::slip44::{BITCOIN, MONERO};
 use errors::rpc::RpcError;
 use proto::address::Address;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,27 @@ impl ChainConfig {
             .iter()
             .find(|t| t.native)
             .and_then(|t| t.bitcoin_network())
+    }
+
+    pub fn monero_network(&self) -> Option<monero_address::Network> {
+        if self.slip_44 != MONERO {
+            return None;
+        }
+        if let Some(network) = self
+            .ftokens
+            .iter()
+            .find(|t| t.native)
+            .and_then(|t| t.monero_network())
+        {
+            return Some(network);
+        }
+        if self.chain_ids[0] == 2 || self.name.to_ascii_lowercase().contains("stagenet") {
+            Some(monero_address::Network::Stagenet)
+        } else if self.testnet == Some(true) {
+            Some(monero_address::Network::Testnet)
+        } else {
+            Some(monero_address::Network::Mainnet)
+        }
     }
 
     pub fn urls(&self) -> &[String] {
@@ -427,6 +448,78 @@ mod tests {
             config.nodes().len(),
             3,
             "all nodes reachable when fallback defaults to true"
+        );
+    }
+
+    #[test]
+    fn test_monero_network_stagenet_testnet_mainnet() {
+        use std::collections::HashMap;
+
+        let stagenet_addr = Address::from_monero_address(
+            "55BScWfUCysJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ7suhUXwdrDJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmCbtqiEG",
+        )
+        .unwrap();
+
+        let mut cfg = ChainConfig {
+            name: "Monero Stagenet".to_string(),
+            chain: "XMR".to_string(),
+            short_name: "monero".to_string(),
+            slip_44: MONERO,
+            testnet: Some(true),
+            chain_ids: [2, 0],
+            diff_block_time: 120,
+            rpc: vec!["https://xmr.nodely.dev:38089".to_string()],
+            ..Default::default()
+        };
+        cfg.ftokens = vec![FToken {
+            name: "Monero".to_string(),
+            symbol: "sXMR".to_string(),
+            decimals: 12,
+            addr: stagenet_addr,
+            logo: None,
+            balances: HashMap::new(),
+            default: true,
+            native: true,
+            chain_hash: cfg.hash(),
+            rate: 0.0,
+        }];
+        assert_eq!(cfg.monero_network(), Some(monero_address::Network::Stagenet));
+
+        // Fallback via chain_ids[0] == 2 without ftokens
+        let mut stagenet_fallback = cfg.clone();
+        stagenet_fallback.ftokens = vec![];
+        stagenet_fallback.name = "Monero".to_string();
+        assert_eq!(
+            stagenet_fallback.monero_network(),
+            Some(monero_address::Network::Stagenet)
+        );
+
+        // Fallback via "stagenet" in name
+        let mut stagenet_named = stagenet_fallback.clone();
+        stagenet_named.chain_ids = [1, 0];
+        stagenet_named.name = "Custom Monero Stagenet".to_string();
+        assert_eq!(
+            stagenet_named.monero_network(),
+            Some(monero_address::Network::Stagenet)
+        );
+
+        // Fallback to Testnet when testnet == Some(true) and chain_ids[0] == 1
+        let mut testnet_fallback = stagenet_fallback.clone();
+        testnet_fallback.chain_ids = [1, 0];
+        testnet_fallback.name = "Monero Testnet".to_string();
+        assert_eq!(
+            testnet_fallback.monero_network(),
+            Some(monero_address::Network::Testnet)
+        );
+
+        // Fallback to Mainnet when testnet is None and chain_ids[0] == 0
+        let mut mainnet_fallback = stagenet_fallback;
+        mainnet_fallback.chain_ids = [0, 0];
+        mainnet_fallback.testnet = None;
+        mainnet_fallback.name = "Monero".to_string();
+        assert_eq!(
+            mainnet_fallback.monero_network(),
+            Some(monero_address::Network::Mainnet)
         );
     }
 }

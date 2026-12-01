@@ -33,12 +33,19 @@ use std::{
 };
 use token::ft::FToken;
 use wallet::{
-    account::AccountV2, bitcoin_wallet::BitcoinWallet, wallet_account::AccountManagement,
-    wallet_init::WalletInit, wallet_security::WalletSecurity, wallet_storage::StorageOperations,
-    Bip39Params, LedgerParams, SecretKeyParams, Wallet, WalletConfig,
+    account::AccountV2,
+    bitcoin_wallet::BitcoinWallet,
+    monero_wallet::{
+        cache_unlocked_xmr_session, clear_unlocked_xmr_session, MoneroWallet,
+    },
+    wallet_account::AccountManagement,
+    wallet_init::WalletInit,
+    wallet_security::WalletSecurity,
+    wallet_storage::StorageOperations,
+    Bip39Params, LedgerParams, MoneroSeedParams, SecretKeyParams, Wallet, WalletConfig,
 };
 
-use crate::{BackgroundBip39Params, BackgroundSKParams};
+use crate::{BackgroundBip39Params, BackgroundMoneroSeedParams, BackgroundSKParams};
 
 const RECOVERY_CACHE_TTL_SECS: u64 = 86_400;
 const RECOVERY_SUB_BATCH_SIZE: usize = 25;
@@ -122,6 +129,26 @@ pub trait WalletManagement {
         &'a mut self,
         params: BackgroundBip39Params<'_>,
     ) -> std::result::Result<(), Self::Error>;
+
+    async fn add_monero_seed_wallet<'a>(
+        &'a mut self,
+        params: BackgroundMoneroSeedParams<'_>,
+    ) -> std::result::Result<(), Self::Error>;
+
+    async fn init_monero_wallet_restore_height(
+        &self,
+        wallet_index: usize,
+        chain_hash: u64,
+        restore_height: Option<u64>,
+        is_restore: bool,
+    ) -> std::result::Result<(), Self::Error>;
+
+    fn derive_monero_first_account(
+        &self,
+        phrase: &SecretString,
+        derivation_type: u8,
+        primary_chain: &ChainConfig,
+    ) -> std::result::Result<Bip39DiscoveredAccount, Self::Error>;
 
     async fn add_ledger_wallet(
         &mut self,
@@ -392,12 +419,192 @@ impl WalletManagement for Background {
 
         let mut indicators = Self::get_indicators(Arc::clone(&self.storage));
 
+        cache_unlocked_xmr_session(wallet.wallet_address, &argon_seed);
         indicators.push(wallet.wallet_address);
         self.wallets.push(wallet);
         self.save_indicators(indicators)?;
         self.storage.flush()?;
 
         Ok(())
+    }
+
+    async fn add_monero_seed_wallet<'a>(
+        &'a mut self,
+        params: BackgroundMoneroSeedParams<'_>,
+    ) -> Result<()> {
+        let provider = self.get_provider(params.chain_hash)?;
+        let device_salt = session::device::get_device_signature();
+        let argon_seed = argon2::derive_key(
+            params.password.expose_secret().as_bytes(),
+            &device_salt,
+            &params.wallet_settings.argon_params.into_config(),
+        )?;
+        let keychain = KeyChain::from_seed(&argon_seed)?;
+        let proof = argon2::derive_key(
+            &argon_seed[..PROOF_SIZE],
+            PROOF_SALT,
+            &params.wallet_settings.argon_params.into_config(),
+        )?;
+        let mut ftokens = provider.config.ftokens.clone();
+        ftokens.extend_from_slice(&params.ftokens);
+
+        let birthday_ts = if params.derivation_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
+        {
+            crypto::monero_seed_utils::polyseed_birthday_unix(params.phrase)
+        } else {
+            None
+        };
+
+        let wallet_config = WalletConfig {
+            keychain,
+            storage: Arc::clone(&self.storage),
+            settings: params.wallet_settings,
+        };
+        let wallet = Wallet::from_monero_seed(
+            MoneroSeedParams {
+                proof,
+                phrase: params.phrase,
+                derivation_type: params.derivation_type,
+                indexes: params.accounts,
+                wallet_name: params.wallet_name,
+                biometric_type: params.biometric_type,
+                chain_config: &provider.config,
+            },
+            wallet_config,
+            ftokens,
+        )
+        .await?;
+
+        let data = wallet.get_wallet_data()?;
+        let account_count = data
+            .slip44_accounts
+            .get(&crypto::slip44::MONERO)
+            .and_then(|m| m.get(&data.bip))
+            .map_or(1, |v| v.len());
+        for idx in 0..account_count {
+            let _ = wallet
+                .init_monero_cache(
+                    idx,
+                    params.chain_hash,
+                    &argon_seed,
+                    params.restore_height,
+                    birthday_ts,
+                    params.is_restore,
+                    Some(&provider),
+                )
+                .await;
+        }
+
+        if data.biometric_type != AuthMethod::None {
+            let session = SessionManager::new(
+                Arc::clone(&self.storage),
+                0,
+                &wallet.wallet_address,
+                &data.settings.cipher_orders,
+            );
+            let secert_bytes = SecretSlice::new(argon_seed.into());
+            session.create_session(secert_bytes).await?;
+        }
+
+        cache_unlocked_xmr_session(wallet.wallet_address, &argon_seed);
+        let mut indicators = Self::get_indicators(Arc::clone(&self.storage));
+        indicators.push(wallet.wallet_address);
+        self.wallets.push(wallet);
+        self.save_indicators(indicators)?;
+        self.storage.flush()?;
+
+        Ok(())
+    }
+
+    async fn init_monero_wallet_restore_height(
+        &self,
+        wallet_index: usize,
+        chain_hash: u64,
+        restore_height: Option<u64>,
+        is_restore: bool,
+    ) -> Result<()> {
+        let wallet = self.get_wallet_by_index(wallet_index)?;
+        let Some(seed) = wallet::monero_wallet::get_unlocked_xmr_session(&wallet.wallet_address)
+        else {
+            return Ok(());
+        };
+        let provider = self.get_provider(chain_hash).ok();
+        let data = wallet.get_wallet_data()?;
+        let monero_bip = DerivationPath::default_bip(crypto::slip44::MONERO);
+        let count = data
+            .slip44_accounts
+            .get(&crypto::slip44::MONERO)
+            .and_then(|m| m.get(&monero_bip))
+            .map_or(1, |v| v.len());
+        for idx in 0..count {
+            wallet
+                .init_monero_cache(
+                    idx,
+                    chain_hash,
+                    &seed,
+                    restore_height,
+                    None,
+                    is_restore,
+                    provider.as_ref(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn derive_monero_first_account(
+        &self,
+        phrase: &SecretString,
+        derivation_type: u8,
+        primary_chain: &ChainConfig,
+    ) -> Result<Bip39DiscoveredAccount> {
+        let native_token = primary_chain
+            .ftokens
+            .iter()
+            .find(|t| t.native)
+            .or_else(|| primary_chain.ftokens.first());
+        let symbol = native_token
+            .map(|t| t.symbol.clone())
+            .unwrap_or_else(|| primary_chain.chain.clone());
+        let decimals = native_token.map(|t| t.decimals).unwrap_or(12);
+        let xmr_net = primary_chain
+            .monero_network()
+            .unwrap_or(monero_address::Network::Stagenet);
+
+        let (_, priv_view, pub_spend, _) = match derivation_type {
+            crypto::monero_seed_utils::DERIVATION_POLYSEED => {
+                let (s, v, ps, pv, _) =
+                    crypto::monero_seed_utils::derive_monero_keys_from_polyseed(phrase)
+                        .map_err(|e| BackgroundError::WalletError(errors::wallet::WalletErrors::BincodeError(e)))?;
+                (s, v, ps, pv)
+            }
+            crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY => {
+                crypto::monero_seed_utils::derive_monero_keys_from_legacy_seed(phrase)
+                    .map_err(|e| BackgroundError::WalletError(errors::wallet::WalletErrors::BincodeError(e)))?
+            }
+            _ => {
+                return Err(BackgroundError::WalletError(
+                    errors::wallet::WalletErrors::InvalidAccountType,
+                ))
+            }
+        };
+
+        let addr = crypto::monero_seed_utils::monero_address_from_view_keys(
+            pub_spend, *priv_view, xmr_net, 0,
+        )
+        .map_err(|e| BackgroundError::WalletError(errors::wallet::WalletErrors::BincodeError(e)))?;
+
+        Ok(Bip39DiscoveredAccount {
+            index: 0,
+            addr,
+            legacy_addr: None,
+            balance: "0".to_string(),
+            decimals,
+            symbol,
+            tx_count: 0,
+            has_activity: false,
+            chain_balances: Vec::new(),
+        })
     }
 
     async fn add_ledger_wallet(
@@ -515,6 +722,12 @@ impl WalletManagement for Background {
             }
         }
 
+        if provider.config.slip_44 == crypto::slip44::MONERO {
+            let _ = wallet
+                .init_monero_cache(0, params.chain_hash, &argon_seed, None, None, false, Some(&provider))
+                .await;
+        }
+
         if data.biometric_type != AuthMethod::None {
             let session = SessionManager::new(
                 Arc::clone(&self.storage),
@@ -527,6 +740,7 @@ impl WalletManagement for Background {
             session.create_session(secert_bytes).await?;
         }
 
+        cache_unlocked_xmr_session(wallet.wallet_address, &argon_seed);
         let mut indicators = Self::get_indicators(Arc::clone(&self.storage));
 
         indicators.push(wallet.wallet_address);
@@ -545,6 +759,7 @@ impl WalletManagement for Background {
     fn delete_wallet(&mut self, wallet_index: usize) -> Result<()> {
         let wallet = self.get_wallet_by_index(wallet_index)?;
         let wallet_address = wallet.wallet_address;
+        clear_unlocked_xmr_session(&wallet_address);
         let mut indicators = Self::get_indicators(Arc::clone(&self.storage));
 
         wallet.clear_data()?;
@@ -728,6 +943,7 @@ impl Background {
         seed: &Argon2Seed,
     ) -> Result<()> {
         let wallet = self.get_wallet_by_index(wallet_index)?;
+        cache_unlocked_xmr_session(wallet.wallet_address, seed);
         let mut data = wallet.get_wallet_data()?;
         let providers = self.get_providers();
 
@@ -778,6 +994,19 @@ impl Background {
                             }
                         }
                     }
+                }
+            } else if provider.config.slip_44 == crypto::slip44::MONERO {
+                let chain_hash = provider.config.hash();
+                let xmr_bip = DerivationPath::default_bip(crypto::slip44::MONERO);
+                let account_count = data
+                    .slip44_accounts
+                    .get(&crypto::slip44::MONERO)
+                    .and_then(|m| m.get(&xmr_bip))
+                    .map_or(0, |v| v.len());
+                for idx in 0..account_count {
+                    let _ = wallet
+                        .init_monero_cache(idx, chain_hash, seed, None, None, false, None)
+                        .await;
                 }
             }
         }
@@ -930,7 +1159,15 @@ impl Background {
             ))
         } else {
             let path = DerivationPath::with_index(chain.slip_44, (0, 0, idx as usize));
-            let acc = AccountV2::from_hd(seed, name, &path, network)?;
+            let mut acc = AccountV2::from_hd(seed, name, &path, network)?;
+            if chain.slip_44 == crypto::slip44::MONERO {
+                if let Some(xmr_net) = chain.monero_network() {
+                    acc.addr = acc
+                        .addr
+                        .re_encode_monero_network(xmr_net)
+                        .map_err(|e| BackgroundError::AccountErrors(AccountErrors::AddrFromPubKeyError(e)))?;
+                }
+            }
             let addr_str = acc.addr.auto_format();
             Ok((
                 Bip39DiscoveredAccount {
@@ -964,7 +1201,9 @@ impl Background {
         > = HashMap::new();
 
         for chain in chains {
-            if chain.slip_44 == crypto::slip44::BITCOIN {
+            if chain.slip_44 == crypto::slip44::BITCOIN
+                || chain.slip_44 == crypto::slip44::MONERO
+            {
                 continue;
             }
             if !derived_by_slip44.contains_key(&chain.slip_44) {
@@ -979,6 +1218,10 @@ impl Background {
         let mut join_set = tokio::task::JoinSet::new();
 
         for (chain_order, chain) in chains.iter().cloned().enumerate() {
+            if chain.slip_44 == crypto::slip44::MONERO {
+                // Privacy chain: cannot probe arbitrary addresses via RPC; skip batch discovery.
+                continue;
+            }
             if chain.slip_44 == crypto::slip44::BITCOIN {
                 let mut btc_entries = Vec::with_capacity(indices.len());
                 for idx in indices {
@@ -1570,5 +1813,243 @@ mod tests_background_wallet {
             .storage()
             .get_versioned::<Bip39RecoveryScanCache>(&cache_key)
             .is_err());
+    }
+
+    fn gen_monero_stagenet_conf() -> ChainConfig {
+        use crypto::monero_seed_utils::{
+            derive_monero_keys_from_polyseed, gen_polyseed_phrase, monero_address_from_view_keys,
+        };
+        use monero_address::Network as MoneroNetwork;
+        use token::ft::FToken;
+
+        let phrase = gen_polyseed_phrase();
+        let (_, priv_view, pub_spend, _, _) = derive_monero_keys_from_polyseed(&phrase).unwrap();
+        let addr_str =
+            monero_address_from_view_keys(pub_spend, *priv_view, MoneroNetwork::Stagenet, 0)
+                .unwrap();
+        let mut cfg = ChainConfig {
+            name: "Monero Stagenet".to_string(),
+            chain: "XMR".to_string(),
+            short_name: "monero".to_string(),
+            slip_44: crypto::slip44::MONERO,
+            testnet: Some(true),
+            chain_ids: [2, 0],
+            diff_block_time: 120,
+            rpc: vec!["http://127.0.0.1:1".to_string()],
+            ..Default::default()
+        };
+        cfg.ftokens = vec![FToken {
+            name: "Monero".to_string(),
+            symbol: "sXMR".to_string(),
+            decimals: 12,
+            addr: Address::from_monero_address(&addr_str).unwrap(),
+            logo: None,
+            balances: HashMap::new(),
+            native: true,
+            default: true,
+            chain_hash: cfg.hash(),
+            rate: 0.0,
+        }];
+        cfg
+    }
+
+    #[tokio::test]
+    async fn test_monero_polyseed_legacy_bip39_lifecycle_and_keystore_compat() {
+        use crate::bg_storage::StorageManagement;
+        use crypto::monero_seed_utils::{
+            gen_monero_legacy_phrase, gen_polyseed_phrase, DERIVATION_BIP39,
+            DERIVATION_MONERO_LEGACY, DERIVATION_POLYSEED,
+        };
+        use history::{status::TransactionStatus, transaction::HistoricalTransaction};
+        use proto::monero_tx::MoneroHistoryTransaction;
+        use storage::codec::{deserialize as codec_deserialize, serialize as codec_serialize};
+        use wallet::{
+            wallet_account::AccountManagement, wallet_crypto::WalletCrypto,
+            wallet_data::WalletDataV2, wallet_storage::StorageOperations,
+        };
+
+        let (mut bg, _dir) = setup_test_background();
+        let xmr_conf = gen_monero_stagenet_conf();
+        let zil_conf = gen_zil_testnet_conf();
+        bg.add_provider(xmr_conf.clone()).unwrap();
+        bg.add_provider(zil_conf.clone()).unwrap();
+
+        let password = SecretString::new(TEST_PASSWORD.into());
+
+        // 1. Polyseed (derivation_type = 1)
+        let polyseed = gen_polyseed_phrase();
+        bg.add_monero_seed_wallet(crate::BackgroundMoneroSeedParams {
+            password: &password,
+            phrase: &polyseed,
+            derivation_type: DERIVATION_POLYSEED,
+            accounts: &[(0, "Account 0".to_string())],
+            wallet_name: "XMR Polyseed".to_string(),
+            biometric_type: AuthMethod::None,
+            wallet_settings: Default::default(),
+            chain_hash: xmr_conf.hash(),
+            ftokens: vec![],
+            restore_height: None,
+            is_restore: false,
+        })
+        .await
+        .unwrap();
+
+        // 2. Legacy 25w (derivation_type = 2)
+        let legacy = gen_monero_legacy_phrase();
+        bg.add_monero_seed_wallet(crate::BackgroundMoneroSeedParams {
+            password: &password,
+            phrase: &legacy,
+            derivation_type: DERIVATION_MONERO_LEGACY,
+            accounts: &[(0, "Account 0".to_string())],
+            wallet_name: "XMR Legacy".to_string(),
+            biometric_type: AuthMethod::None,
+            wallet_settings: Default::default(),
+            chain_hash: xmr_conf.hash(),
+            ftokens: vec![],
+            restore_height: Some(2_000_000),
+            is_restore: true,
+        })
+        .await
+        .unwrap();
+
+        // 3. Existing BIP39 wallet switching to Monero Stagenet
+        let bip39 = Background::gen_bip39(12).unwrap();
+        bg.add_bip39_wallet(BackgroundBip39Params {
+            password: &password,
+            mnemonic_str: &bip39,
+            mnemonic_check: true,
+            accounts: &[(0, "Account 0".to_string())],
+            passphrase: &empty_passphrase(),
+            wallet_name: "Multi-chain BIP39".to_string(),
+            biometric_type: AuthMethod::None,
+            wallet_settings: Default::default(),
+            chain_hash: zil_conf.hash(),
+            ftokens: vec![],
+        })
+        .await
+        .unwrap();
+
+        // Verify Polyseed address, subaddress creation, phrase reveal, and non-Monero switch guard.
+        let poly_seed = bg
+            .unlock_wallet_with_password(&password, None, 0)
+            .await
+            .unwrap();
+        let poly_wallet = bg.get_wallet_by_index(0).unwrap();
+        let poly_data = poly_wallet.get_wallet_data().unwrap();
+        assert_eq!(poly_data.derivation_type, DERIVATION_POLYSEED);
+        let poly_acc0 = poly_data.get_account(0).unwrap().addr.auto_format();
+        assert!(poly_acc0.starts_with('5'));
+        assert_eq!(
+            poly_wallet
+                .reveal_phrase_string(&poly_seed)
+                .unwrap()
+                .expose_secret(),
+            polyseed.expose_secret()
+        );
+
+        let all_chains: Vec<_> = bg.get_providers().into_iter().map(|p| p.config).collect();
+        poly_wallet
+            .add_next_bip39_account(
+                "Account 1".to_string(),
+                1,
+                &empty_passphrase(),
+                &poly_seed,
+                &all_chains,
+            )
+            .await
+            .unwrap();
+        let poly_data2 = poly_wallet.get_wallet_data().unwrap();
+        let poly_acc1 = poly_data2.get_account(1).unwrap().addr.auto_format();
+        assert!(poly_acc1.starts_with('7'));
+
+        // Polyseed wallet must refuse switching to non-Monero chain.
+        assert!(bg.select_accounts_chain(0, zil_conf.hash()).await.is_err());
+
+        // Legacy 25w phrase reveal & KeyStore (.zp) export + restore round-trip.
+        let legacy_seed = bg
+            .unlock_wallet_with_password(&password, None, 1)
+            .await
+            .unwrap();
+        let legacy_wallet = bg.get_wallet_by_index(1).unwrap();
+        assert_eq!(
+            legacy_wallet
+                .reveal_phrase_string(&legacy_seed)
+                .unwrap()
+                .expose_secret(),
+            legacy.expose_secret()
+        );
+        let legacy_acc0 = legacy_wallet
+            .get_wallet_data()
+            .unwrap()
+            .get_account(0)
+            .unwrap()
+            .addr
+            .auto_format();
+        assert!(legacy_acc0.starts_with('5'));
+
+        let backup_bytes = bg.get_keystore(1, &password).await.unwrap();
+        let (mut bg2, _dir2) = setup_test_background();
+        bg2.add_provider(xmr_conf.clone()).unwrap();
+        bg2.load_keystore(backup_bytes, &password, AuthMethod::None)
+            .await
+            .unwrap();
+        assert_eq!(bg2.wallets.len(), 1);
+        let restored_legacy = bg2.get_wallet_by_index(0).unwrap();
+        let restored_legacy_data = restored_legacy.get_wallet_data().unwrap();
+        assert_eq!(
+            restored_legacy_data.derivation_type,
+            DERIVATION_MONERO_LEGACY
+        );
+        assert_eq!(
+            restored_legacy_data.get_account(0).unwrap().addr.auto_format(),
+            legacy_acc0
+        );
+
+        // Multi-chain BIP39 wallet switches cleanly to Monero Stagenet.
+        bg.select_accounts_chain(2, xmr_conf.hash()).await.unwrap();
+        let bip_data = bg.get_wallet_by_index(2).unwrap().get_wallet_data().unwrap();
+        assert_eq!(bip_data.derivation_type, DERIVATION_BIP39);
+        assert_eq!(bip_data.slip44, crypto::slip44::MONERO);
+        assert!(bip_data
+            .get_account(0)
+            .unwrap()
+            .addr
+            .auto_format()
+            .starts_with('5'));
+
+        // Storage backward-compatibility: WalletDataV2 & HistoricalTransaction MsgPack/Bincode round-trip.
+        let encoded_wd = codec_serialize(&poly_data2).unwrap();
+        let decoded_wd: WalletDataV2 = codec_deserialize(&encoded_wd).unwrap();
+        assert_eq!(decoded_wd.derivation_type, DERIVATION_POLYSEED);
+
+        let tx_hist = HistoricalTransaction {
+            status: TransactionStatus::Success,
+            metadata: Default::default(),
+            evm: None,
+            scilla: None,
+            btc: None,
+            tron: None,
+            solana: None,
+            monero: Some(MoneroHistoryTransaction {
+                tx_hash: "aa".repeat(32),
+                from: poly_acc0.clone(),
+                to: poly_acc1.clone(),
+                amount: "1000000000000".to_string(),
+                fee: "15000000".to_string(),
+                block_number: 2_500_000,
+                is_incoming: false,
+                payment_id: None,
+            }),
+            signed_message: None,
+            timestamp: 1_700_000_000_000,
+        };
+        let encoded_hist = codec_serialize(&tx_hist).unwrap();
+        let decoded_hist: HistoricalTransaction = codec_deserialize(&encoded_hist).unwrap();
+        assert_eq!(decoded_hist.monero.as_ref().unwrap().amount, "1000000000000");
+
+        // Legacy bincode v0 compatibility for WalletDataV2 (derivation_type already existed on V2).
+        let bincode_bytes = bincode::serialize(&poly_data2).unwrap();
+        let decoded_v0: WalletDataV2 = bincode::deserialize(&bincode_bytes).unwrap();
+        assert_eq!(decoded_v0.derivation_type, DERIVATION_POLYSEED);
     }
 }

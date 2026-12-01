@@ -20,6 +20,7 @@ pub enum SecretKey {
     ),
     Secp256k1Tron([u8; SECRET_KEY_SIZE]),
     Ed25519Solana([u8; SECRET_KEY_SIZE]),
+    Ed25519Monero(([u8; SECRET_KEY_SIZE], [u8; SECRET_KEY_SIZE], u8)),
 }
 
 impl Zeroize for SecretKey {
@@ -30,6 +31,10 @@ impl Zeroize for SecretKey {
             SecretKey::Secp256k1Bitcoin((key, _, _)) => key.zeroize(),
             SecretKey::Secp256k1Tron(key) => key.zeroize(),
             SecretKey::Ed25519Solana(key) => key.zeroize(),
+            SecretKey::Ed25519Monero((spend, view, _)) => {
+                spend.zeroize();
+                view.zeroize();
+            }
         }
     }
 }
@@ -102,6 +107,12 @@ impl SecretKey {
                 result.extend_from_slice(sk);
                 Ok(result)
             }
+            SecretKey::Ed25519Monero((spend, view, network)) => {
+                let mut result = vec![5u8, *network];
+                result.extend_from_slice(spend);
+                result.extend_from_slice(view);
+                Ok(result)
+            }
         }
     }
 
@@ -143,6 +154,19 @@ impl SecretKey {
 
                 Ok(SecretKey::Secp256k1Bitcoin((key_data, network, addr_type)))
             }
+            5 => {
+                if bytes.len() != 2 + SECRET_KEY_SIZE * 2 {
+                    return Err(SecretKeyError::InvalidLength);
+                }
+                let network = bytes[1];
+                let spend: [u8; SECRET_KEY_SIZE] = bytes[2..2 + SECRET_KEY_SIZE]
+                    .try_into()
+                    .or(Err(SecretKeyError::SecretKeySliceError))?;
+                let view: [u8; SECRET_KEY_SIZE] = bytes[2 + SECRET_KEY_SIZE..]
+                    .try_into()
+                    .or(Err(SecretKeyError::SecretKeySliceError))?;
+                Ok(SecretKey::Ed25519Monero((spend, view, network)))
+            }
             _ => Err(SecretKeyError::InvalidKeyType),
         }
     }
@@ -162,6 +186,7 @@ impl AsRef<[u8]> for SecretKey {
             SecretKey::Secp256k1Bitcoin((data, _, _)) => data,
             SecretKey::Secp256k1Tron(data) => data,
             SecretKey::Ed25519Solana(data) => data,
+            SecretKey::Ed25519Monero((spend, _, _)) => spend,
         }
     }
 }

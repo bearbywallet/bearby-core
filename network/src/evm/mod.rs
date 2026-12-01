@@ -573,6 +573,7 @@ mod tests {
             btc: None,
             tron: Some(tron_receipt),
             solana: None,
+            monero: None,
             signed_message: None,
             timestamp: 1773553056000,
         };

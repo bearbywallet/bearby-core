@@ -242,6 +242,7 @@ fn build_btc_historical_entry(ctx: BtcEntryBuildCtx<'_>) -> HistoricalTransactio
         )),
         tron: None,
         solana: None,
+        monero: None,
         signed_message: None,
         timestamp: btc_tx_timestamp_ms(ctx.result).unwrap_or(ctx.now_ms),
     }

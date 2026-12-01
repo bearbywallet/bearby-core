@@ -84,11 +84,20 @@ impl StorageOperations for Wallet {
             .get_versioned::<WalletDataV2>(self.wallet_address.as_slice())
         {
             Ok(d) => d,
-            Err(_) => {
+            Err(e_v2) => {
                 let v1: WalletDataV1 = self
                     .storage
                     .get_versioned(self.wallet_address.as_slice())
-                    .map_err(WalletErrors::from)?;
+                    .map_err(|e_v1| {
+                        if matches!(
+                            e_v2,
+                            errors::storage::LocalStorageError::StorageDataNotFound
+                        ) {
+                            WalletErrors::from(e_v1)
+                        } else {
+                            WalletErrors::from(e_v2)
+                        }
+                    })?;
                 let v2: WalletDataV2 = v1.into();
                 self.save_wallet_data(&v2)?;
                 v2

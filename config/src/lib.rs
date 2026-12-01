@@ -6,6 +6,7 @@ pub mod argon;
 pub mod bip39;
 pub mod cipher;
 pub mod key;
+pub mod monero_words;
 pub mod provider;
 pub mod session;
 pub mod sha;

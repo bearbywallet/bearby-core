@@ -10,6 +10,7 @@ use errors::tx::TransactionErrors;
 use proto::{
     address::Address,
     btc_tx::BitcoinMetadata,
+    monero_tx::MoneroHistoryTransaction,
     pubkey::PubKey,
     solana_tx::SolanaHistoryTransaction,
     tron_tx::TronTransactionReceipt,
@@ -108,6 +109,8 @@ pub struct HistoricalTransaction {
     pub tron: Option<TronTransactionReceipt>,
     #[serde(with = "optional_solana_history")]
     pub solana: Option<SolanaHistoryTransaction>,
+    #[serde(default)]
+    pub monero: Option<MoneroHistoryTransaction>,
     pub signed_message: Option<String>,
     pub timestamp: u64,
 }
@@ -244,6 +247,7 @@ impl HistoricalTransaction {
             btc: None,
             tron: None,
             solana: None,
+            monero: None,
             signed_message: serde_json::to_string(&signed_msg).ok(),
             timestamp,
         }
@@ -286,6 +290,7 @@ impl HistoricalTransaction {
             btc: None,
             tron: None,
             solana: None,
+            monero: None,
             signed_message: serde_json::to_string(&signed_msg).ok(),
             timestamp,
         }
@@ -335,6 +340,7 @@ impl HistoricalTransaction {
                     btc: None,
                     tron: None,
                     solana: None,
+                    monero: None,
                     signed_message: None,
                     timestamp,
                 })
@@ -398,6 +404,7 @@ impl HistoricalTransaction {
                     btc: None,
                     tron: None,
                     solana: None,
+                    monero: None,
                     signed_message: None,
                     timestamp,
                 })
@@ -410,6 +417,7 @@ impl HistoricalTransaction {
                 btc: Some((tx, btc_meta)),
                 tron: None,
                 solana: None,
+                monero: None,
                 signed_message: None,
                 timestamp,
             }),
@@ -421,6 +429,7 @@ impl HistoricalTransaction {
                 btc: None,
                 tron: Some(tron_tx),
                 solana: None,
+                monero: None,
                 signed_message: None,
                 timestamp,
             }),
@@ -432,6 +441,19 @@ impl HistoricalTransaction {
                 btc: None,
                 tron: None,
                 solana: Some(SolanaHistoryTransaction::from(solana_receipt)),
+                monero: None,
+                signed_message: None,
+                timestamp,
+            }),
+            TransactionReceipt::Monero((monero_receipt, metadata)) => Ok(Self {
+                status: TransactionStatus::Pending,
+                metadata,
+                evm: None,
+                scilla: None,
+                btc: None,
+                tron: None,
+                solana: None,
+                monero: Some(MoneroHistoryTransaction::from(monero_receipt)),
                 signed_message: None,
                 timestamp,
             }),

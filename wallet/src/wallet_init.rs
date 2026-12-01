@@ -16,7 +16,9 @@ use std::{
 };
 use token::ft::FToken;
 
-use crate::{wallet_storage::StorageOperations, Bip39Params, LedgerParams, WalletConfig};
+use crate::{
+    wallet_storage::StorageOperations, Bip39Params, LedgerParams, MoneroSeedParams, WalletConfig,
+};
 
 #[async_trait]
 pub trait WalletInit {
@@ -42,6 +44,14 @@ pub trait WalletInit {
 
     async fn from_bip39_words(
         params: Bip39Params<'_>,
+        config: WalletConfig,
+        ftokens: Vec<FToken>,
+    ) -> std::result::Result<Self, Self::Error>
+    where
+        Self: Sized;
+
+    async fn from_monero_seed(
+        params: MoneroSeedParams<'_>,
         config: WalletConfig,
         ftokens: Vec<FToken>,
     ) -> std::result::Result<Self, Self::Error>
@@ -291,7 +301,14 @@ impl WalletInit for Wallet {
                     account
                 } else {
                     let path = crypto::bip49::DerivationPath::with_index(slip44, (0, 0, *idx));
-                    AccountV2::from_hd(&mnemonic_seed_secret, name.clone(), &path, network)?
+                    let mut account =
+                        AccountV2::from_hd(&mnemonic_seed_secret, name.clone(), &path, network)?;
+                    if slip44 == slip44::MONERO {
+                        if let Some(xmr_net) = effective_chain.monero_network() {
+                            account.addr = account.addr.re_encode_monero_network(xmr_net)?;
+                        }
+                    }
+                    account
                 };
                 accounts.push(account);
             }
@@ -318,6 +335,108 @@ impl WalletInit for Wallet {
             selected_account: 0,
             bip_preferences: HashMap::new(),
             derivation_type: 0,
+        };
+
+        wallet.save_wallet_data(&data)?;
+        wallet.save_ftokens(&ftokens)?;
+        wallet.storage.flush()?;
+
+        Ok(wallet)
+    }
+
+    async fn from_monero_seed(
+        params: MoneroSeedParams<'_>,
+        config: WalletConfig,
+        ftokens: Vec<FToken>,
+    ) -> Result<Self> {
+        use crypto::monero_seed_utils::{
+            derive_monero_keys_from_legacy_seed, derive_monero_keys_from_polyseed,
+            monero_address_from_view_keys, DERIVATION_MONERO_LEGACY, DERIVATION_POLYSEED,
+        };
+        use proto::address::Address;
+
+        let (_, priv_view, pub_spend, _) = match params.derivation_type {
+            DERIVATION_POLYSEED => {
+                let (s, v, ps, pv, _) = derive_monero_keys_from_polyseed(params.phrase)
+                    .map_err(WalletErrors::BincodeError)?;
+                (s, v, ps, pv)
+            }
+            DERIVATION_MONERO_LEGACY => derive_monero_keys_from_legacy_seed(params.phrase)
+                .map_err(WalletErrors::BincodeError)?,
+            other => {
+                return Err(WalletErrors::BincodeError(format!(
+                    "Unsupported Monero derivation_type: {other}"
+                )))
+            }
+        };
+
+        let phrase_bytes: Vec<u8> = params.phrase.expose_secret().trim().as_bytes().to_vec();
+        let cipher_entropy = config
+            .keychain
+            .encrypt(phrase_bytes, &config.settings.cipher_orders)?;
+        let cipher_proof = config
+            .keychain
+            .make_proof(&params.proof, &config.settings.cipher_orders)?;
+        let proof_key = Self::safe_storage_save(&cipher_proof, Arc::clone(&config.storage))?;
+        drop(cipher_proof);
+        let cipher_entropy_key =
+            Self::safe_storage_save(&cipher_entropy, Arc::clone(&config.storage))?;
+
+        let wallet_address: [u8; SHA256_SIZE] = Self::wallet_key_gen();
+        let target_bip = crypto::bip49::DerivationPath::default_bip(slip44::MONERO);
+        let chain_hash = params.chain_config.hash();
+        let xmr_net = params
+            .chain_config
+            .monero_network()
+            .unwrap_or(monero_address::Network::Stagenet);
+
+        let mut accounts = Vec::with_capacity(params.indexes.len().max(1));
+        if params.indexes.is_empty() {
+            let addr_str =
+                monero_address_from_view_keys(pub_spend, *priv_view, xmr_net, 0)
+                    .map_err(WalletErrors::BincodeError)?;
+            accounts.push(AccountV2 {
+                name: "Account 0".to_string(),
+                account_type: crate::account_type::AccountType::Bip39HD(0),
+                addr: Address::from_monero_address(&addr_str)?,
+                pub_key: None,
+            });
+        } else {
+            for (idx, name) in params.indexes {
+                let addr_str =
+                    monero_address_from_view_keys(pub_spend, *priv_view, xmr_net, *idx as u32)
+                        .map_err(WalletErrors::BincodeError)?;
+                accounts.push(AccountV2 {
+                    name: name.clone(),
+                    account_type: crate::account_type::AccountType::Bip39HD(*idx),
+                    addr: Address::from_monero_address(&addr_str)?,
+                    pub_key: None,
+                });
+            }
+        }
+
+        let slip44_accounts = HashMap::from([(
+            slip44::MONERO,
+            HashMap::from([(target_bip, accounts)]),
+        )]);
+
+        let wallet = Self {
+            storage: config.storage,
+            wallet_address,
+        };
+        let data = WalletDataV2 {
+            chain_hash,
+            bip: target_bip,
+            wallet_name: params.wallet_name,
+            biometric_type: params.biometric_type,
+            proof_key,
+            settings: config.settings,
+            slip44_accounts,
+            slip44: slip44::MONERO,
+            wallet_type: WalletTypes::SecretPhrase((cipher_entropy_key, false)),
+            selected_account: 0,
+            bip_preferences: HashMap::new(),
+            derivation_type: params.derivation_type,
         };
 
         wallet.save_wallet_data(&data)?;

@@ -810,6 +810,10 @@ impl BitcoinWallet for Wallet {
         chain_hash: u64,
         network: bitcoin::Network,
     ) -> Result<()> {
+        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39 {
+            return Ok(());
+        }
+
         match &data.wallet_type {
             WalletTypes::SecretPhrase(_) => {
                 let mnemonic = self.reveal_mnemonic(seed_bytes)?;
@@ -1127,6 +1131,10 @@ impl BitcoinWallet for Wallet {
         }
 
         let mut data = self.get_wallet_data()?;
+
+        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39 {
+            return Ok(());
+        }
 
         match &data.wallet_type {
             WalletTypes::SecretPhrase(_) => {

@@ -39,6 +39,11 @@ solana-message.workspace = true
 solana-system-interface.workspace = true
 spl-token.workspace = true
 spl-associated-token-account.workspace = true
+monero-oxide.workspace = true
+monero-address.workspace = true
+monero-wallet.workspace = true
+curve25519-dalek.workspace = true
+rand_core_06.workspace = true
 
 [dev-dependencies]
 mockito = "1.5.0"

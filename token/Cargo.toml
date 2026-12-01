@@ -9,6 +9,7 @@ serde_json.workspace = true
 serde.workspace = true
 rmp-serde.workspace = true
 bitcoin.workspace = true
+monero-address.workspace = true
 
 proto = { path = "../proto" }
 config = { path = "../config" }

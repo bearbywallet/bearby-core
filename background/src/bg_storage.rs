@@ -240,10 +240,18 @@ impl StorageManagement for Background {
                 let words = String::from_utf8(keystore.keys).map_err(|_| {
                     BackgroundError::Bip39Error(pqbip39::errors::Bip39Error::UnknownWord(0))
                 })?;
-                let mnemonic =
-                    Mnemonic::parse_str_without_checksum(&EN_WORDS, &SecretString::from(words))?;
-                let mnemonic_entropy: Vec<u8> = mnemonic.to_entropy().expose_secret().to_vec();
-                let cipher_entropy = keychain.encrypt(mnemonic_entropy, &cipher_orders)?;
+                let raw_secret = if keystore.wallet_data.derivation_type
+                    != crypto::monero_seed_utils::DERIVATION_BIP39
+                {
+                    words.trim().as_bytes().to_vec()
+                } else {
+                    let mnemonic = Mnemonic::parse_str_without_checksum(
+                        &EN_WORDS,
+                        &SecretString::from(words),
+                    )?;
+                    mnemonic.to_entropy().expose_secret().to_vec()
+                };
+                let cipher_entropy = keychain.encrypt(raw_secret, &cipher_orders)?;
                 let cipher_entropy_key =
                     Wallet::safe_storage_save(&cipher_entropy, Arc::clone(&self.storage))?;
                 let proof_key =
@@ -298,8 +306,7 @@ impl StorageManagement for Background {
         let keys = match wallet_data.wallet_type {
             WalletTypes::Ledger(_) => Vec::with_capacity(0),
             WalletTypes::SecretPhrase((_, _)) => wallet
-                .reveal_mnemonic(&argon_seed)?
-                .to_phrase()
+                .reveal_phrase_string(&argon_seed)?
                 .expose_secret()
                 .as_bytes()
                 .to_vec(),

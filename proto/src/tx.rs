@@ -1,6 +1,7 @@
 use crate::address::Address;
 use crate::btc_tx;
 use crate::keypair::KeyPair;
+use crate::monero_tx::{MoneroTxReceipt, MoneroTxRequest};
 use crate::pubkey::PubKey;
 use crate::signature::Signature;
 use crate::solana_tx::{SolanaTransaction, SolanaTransactionReceipt};
@@ -74,6 +75,7 @@ pub enum TransactionReceipt {
     ),
     Tron((TronTransactionReceipt, TransactionMetadata)),
     Solana((SolanaTransactionReceipt, TransactionMetadata)),
+    Monero((MoneroTxReceipt, TransactionMetadata)),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -90,6 +92,7 @@ pub enum TransactionRequest {
     ),
     Tron((TronTransaction, TransactionMetadata)),
     Solana((SolanaTransaction, TransactionMetadata)),
+    Monero((MoneroTxRequest, TransactionMetadata)),
 }
 
 impl TransactionReceipt {
@@ -207,6 +210,17 @@ impl TransactionReceipt {
                 sig.verify(&receipt.message, &pk)
                     .map_err(|_| TransactionErrors::InvalidSignature)
             }
+
+            Self::Monero((receipt, _metadata)) => {
+                let raw_bytes = hex::decode(&receipt.raw_tx_hex)
+                    .map_err(|_| TransactionErrors::InvalidTransaction)?;
+                let mut slice = raw_bytes.as_slice();
+                let tx = monero_oxide::transaction::Transaction::<
+                    monero_oxide::transaction::NotPruned,
+                >::read(&mut slice)
+                .map_err(|_| TransactionErrors::InvalidTransaction)?;
+                Ok(hex::encode(tx.hash()) == receipt.tx_hash && !tx.prefix().inputs.is_empty())
+            }
         }
     }
 
@@ -218,6 +232,7 @@ impl TransactionReceipt {
             Self::Bitcoin((_tx, metadata, _)) => metadata.hash.as_deref(),
             Self::Tron((_tx, metadata)) => metadata.hash.as_deref(),
             Self::Solana((_tx, metadata)) => metadata.hash.as_deref(),
+            Self::Monero((_tx, metadata)) => metadata.hash.as_deref(),
         }
     }
 
@@ -229,6 +244,7 @@ impl TransactionReceipt {
             Self::Bitcoin((_tx, ref mut metadata, _)) => metadata,
             Self::Tron((_tx, ref mut metadata)) => metadata,
             Self::Solana((_tx, ref mut metadata)) => metadata,
+            Self::Monero((_tx, ref mut metadata)) => metadata,
         }
     }
 
@@ -240,6 +256,7 @@ impl TransactionReceipt {
             Self::Bitcoin((_tx, ref metadata, _)) => metadata,
             Self::Tron((_tx, ref metadata)) => metadata,
             Self::Solana((_tx, ref metadata)) => metadata,
+            Self::Monero((_tx, ref metadata)) => metadata,
         }
     }
 }
@@ -337,6 +354,17 @@ impl TransactionRequest {
                 metadata.signer = Some(keypair.get_addr()?);
                 Ok(TransactionReceipt::Solana((receipt, metadata)))
             }
+            TransactionRequest::Monero((tx, mut metadata)) => match keypair {
+                KeyPair::Ed25519Monero((pub_s, _, priv_s, priv_v, _)) => {
+                    let receipt = tx.sign(priv_s, priv_v, pub_s)?;
+                    metadata.hash = Some(receipt.tx_hash.clone());
+                    if metadata.signer.is_none() {
+                        metadata.signer = Some(keypair.get_addr()?);
+                    }
+                    Ok(TransactionReceipt::Monero((receipt, metadata)))
+                }
+                _ => Err(TransactionErrors::InvalidSecretKey),
+            },
         }
     }
 
@@ -395,6 +423,7 @@ impl TransactionRequest {
             }
             TransactionRequest::Tron((tx, _)) => Ok(tx.encode()),
             TransactionRequest::Solana((tx, _)) => Ok(tx.message.clone()),
+            TransactionRequest::Monero(_) => Err(TransactionErrors::EncodeTxRlpError),
         }
     }
 
@@ -500,6 +529,7 @@ impl TransactionRequest {
                 metadata.hash = Some(receipt.tx_id());
                 Ok(TransactionReceipt::Solana((receipt, metadata)))
             }
+            TransactionRequest::Monero(_) => Err(TransactionErrors::InvalidTransaction),
         }
     }
 
@@ -539,6 +569,9 @@ impl TransactionRequest {
                 .to_address()
                 .unwrap_or(Address::Secp256k1Tron(Address::ZERO)),
             TransactionRequest::Solana((_, _)) => Address::Ed25519Solana(Pubkey::default()),
+            TransactionRequest::Monero((tx, _)) => {
+                Address::from_monero_address(&tx.to).unwrap_or_else(|_| Address::Ed25519Monero(Vec::new()))
+            }
         }
     }
 
@@ -557,6 +590,9 @@ impl TransactionRequest {
                 metadata.icon = Some(icon);
             }
             TransactionRequest::Solana((_, metadata)) => {
+                metadata.icon = Some(icon);
+            }
+            TransactionRequest::Monero((_, metadata)) => {
                 metadata.icon = Some(icon);
             }
         }

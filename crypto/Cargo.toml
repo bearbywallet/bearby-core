@@ -12,6 +12,14 @@ sha2.workspace = true
 pqbip39.workspace = true
 bitcoin.workspace = true
 serde.workspace = true
+zeroize.workspace = true
+secrecy.workspace = true
+curve25519-dalek.workspace = true
+rand_core_06.workspace = true
+monero-oxide.workspace = true
+monero-address.workspace = true
+polyseed.workspace = true
+monero-seed.workspace = true
 errors = { path = "../errors" }
 config = { path = "../config" }
 

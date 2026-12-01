@@ -28,6 +28,13 @@ solana-pubkey.workspace = true
 solana-system-interface.workspace = true
 spl-associated-token-account.workspace = true
 spl-token.workspace = true
+monero-oxide.workspace = true
+monero-wallet.workspace = true
+monero-address.workspace = true
+monero-interface.workspace = true
+monero-daemon-rpc.workspace = true
+polyseed.workspace = true
+monero-seed.workspace = true
 errors = { path = "../errors" }
 intl = { path = "../intl" }
 background = { path = "../background" }

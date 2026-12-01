@@ -8,6 +8,7 @@ use cipher::argon2::Argon2Seed;
 use crypto::bip49::DerivationPath;
 use crypto::slip44;
 use errors::wallet::WalletErrors;
+use network::common::Provider;
 use proto::btc_utils::AddressChain;
 use proto::pubkey::PubKey;
 use proto::secret_key::SecretKey;
@@ -180,8 +181,19 @@ impl AccountManagement for Wallet {
             return Ok(());
         }
 
+        // Monero-native seed wallets (Polyseed / Legacy 25w) only own Monero accounts.
+        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39
+            && target_slip44 != slip44::MONERO
+        {
+            return Ok(());
+        }
+
         match &data.wallet_type {
             WalletTypes::SecretKey => {
+                // Keep Monero SK wallets isolated from secp256k1/Solana chains and vice versa.
+                if (target_slip44 == slip44::MONERO) != (data.slip44 == slip44::MONERO) {
+                    return Ok(());
+                }
                 let keypair = self.reveal_keypair(0, seed_bytes, passphrase)?;
                 let sk = keypair.get_secretkey()?;
                 let raw_key: [u8; 32] = sk.as_ref().try_into().map_err(|_| {
@@ -203,6 +215,7 @@ impl AccountManagement for Wallet {
                                 addr_type,
                             ))
                         }
+                        slip44::MONERO => sk.clone(),
                         _ => SecretKey::Secp256k1Keccak256Ethereum(raw_key),
                     };
                     accounts.push(AccountV2::from_secret_key(
@@ -214,6 +227,64 @@ impl AccountManagement for Wallet {
                 }
             }
             WalletTypes::SecretPhrase(_) => {
+                let resolved_xmr_net = if target_slip44 == slip44::MONERO {
+                    bip_map
+                        .get(&target_bip)
+                        .and_then(|v| v.first())
+                        .and_then(|a| a.addr.get_monero_network().ok())
+                        .or_else(|| {
+                            let providers =
+                                network::provider::NetworkProvider::load_network_configs(
+                                    Arc::clone(&self.storage),
+                                );
+                            providers
+                                .iter()
+                                .find(|p| {
+                                    p.config.hash() == data.chain_hash
+                                        && p.config.slip_44 == slip44::MONERO
+                                })
+                                .or_else(|| {
+                                    providers.iter().find(|p| p.config.slip_44 == slip44::MONERO)
+                                })
+                                .and_then(|p| p.config.monero_network())
+                        })
+                        .unwrap_or(monero_address::Network::Stagenet)
+                } else {
+                    monero_address::Network::Stagenet
+                };
+
+                if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39 {
+                    let phrase = self.reveal_phrase_string(seed_bytes)?;
+                    let (_, priv_view, pub_spend, _) = if data.derivation_type
+                        == crypto::monero_seed_utils::DERIVATION_POLYSEED
+                    {
+                        let (s, v, ps, pv, _) =
+                            crypto::monero_seed_utils::derive_monero_keys_from_polyseed(&phrase)
+                                .map_err(WalletErrors::BincodeError)?;
+                        (s, v, ps, pv)
+                    } else {
+                        crypto::monero_seed_utils::derive_monero_keys_from_legacy_seed(&phrase)
+                            .map_err(WalletErrors::BincodeError)?
+                    };
+                    let accounts = bip_map.entry(target_bip).or_default();
+                    for (idx, name) in missing {
+                        let addr_str = crypto::monero_seed_utils::monero_address_from_view_keys(
+                            pub_spend,
+                            *priv_view,
+                            resolved_xmr_net,
+                            idx as u32,
+                        )
+                        .map_err(WalletErrors::BincodeError)?;
+                        accounts.push(AccountV2 {
+                            name,
+                            account_type: AccountType::Bip39HD(idx),
+                            addr: proto::address::Address::from_monero_address(&addr_str)?,
+                            pub_key: None,
+                        });
+                    }
+                    return Ok(());
+                }
+
                 let m = self.reveal_mnemonic(seed_bytes)?;
                 let mnemonic_seed_secret = Arc::new(m.to_seed(passphrase)?);
 
@@ -224,7 +295,11 @@ impl AccountManagement for Wallet {
                     } else {
                         DerivationPath::with_index(target_slip44, (0, 0, idx))
                     };
-                    let account = AccountV2::from_hd(&mnemonic_seed_secret, name, &path, network)?;
+                    let mut account =
+                        AccountV2::from_hd(&mnemonic_seed_secret, name, &path, network)?;
+                    if target_slip44 == slip44::MONERO {
+                        account.addr = account.addr.re_encode_monero_network(resolved_xmr_net)?;
+                    }
                     accounts.push(account);
                 }
             }
@@ -296,6 +371,56 @@ impl AccountManagement for Wallet {
         chains: &[ChainConfig],
     ) -> Result<()> {
         let mut data = self.get_wallet_data()?;
+
+        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39 {
+            let bip = crypto::bip49::DerivationPath::default_bip(slip44::MONERO);
+            let already_exists = data
+                .slip44_accounts
+                .get(&slip44::MONERO)
+                .and_then(|bip_map| bip_map.get(&bip))
+                .is_some_and(|accounts| accounts.iter().any(|a| a.account_type.value() == index));
+            if already_exists {
+                return Ok(());
+            }
+            let phrase = self.reveal_phrase_string(seed_bytes)?;
+            let (_, priv_view, pub_spend, _) =
+                if data.derivation_type == crypto::monero_seed_utils::DERIVATION_POLYSEED {
+                    let (s, v, ps, pv, _) =
+                        crypto::monero_seed_utils::derive_monero_keys_from_polyseed(&phrase)
+                            .map_err(WalletErrors::BincodeError)?;
+                    (s, v, ps, pv)
+                } else {
+                    crypto::monero_seed_utils::derive_monero_keys_from_legacy_seed(&phrase)
+                        .map_err(WalletErrors::BincodeError)?
+                };
+            let xmr_net = chains
+                .iter()
+                .find(|c| c.hash() == data.chain_hash)
+                .and_then(|c| c.monero_network())
+                .unwrap_or(monero_address::Network::Stagenet);
+            let addr_str = crypto::monero_seed_utils::monero_address_from_view_keys(
+                pub_spend,
+                *priv_view,
+                xmr_net,
+                index as u32,
+            )
+            .map_err(WalletErrors::BincodeError)?;
+            let hd_account = AccountV2 {
+                name,
+                account_type: AccountType::Bip39HD(index),
+                addr: proto::address::Address::from_monero_address(&addr_str)?,
+                pub_key: None,
+            };
+            data.slip44_accounts
+                .entry(slip44::MONERO)
+                .or_default()
+                .entry(bip)
+                .or_default()
+                .push(hd_account);
+            self.save_wallet_data(&data)?;
+            return Ok(());
+        }
+
         let m = self.reveal_mnemonic(seed_bytes)?;
         let mnemonic_seed_secret = Arc::new(m.to_seed(passphrase)?);
         let wallet_chain_hash = data.chain_hash;
@@ -326,7 +451,7 @@ impl AccountManagement for Wallet {
                 continue;
             }
 
-            let hd_account = if slip44 == crypto::slip44::BITCOIN {
+            let mut hd_account = if slip44 == crypto::slip44::BITCOIN {
                 self.generate_bip39_btc_account(
                     &mnemonic_seed_secret,
                     index,
@@ -338,6 +463,13 @@ impl AccountManagement for Wallet {
                 let path = crypto::bip49::DerivationPath::with_index(slip44, (0, 0, index));
                 AccountV2::from_hd(&mnemonic_seed_secret, name.clone(), &path, network)?
             };
+            if slip44 == crypto::slip44::MONERO {
+                if let Some(xmr_net) = effective_chain.monero_network() {
+                    if let Ok(reencoded) = hd_account.addr.re_encode_monero_network(xmr_net) {
+                        hd_account.addr = reencoded;
+                    }
+                }
+            }
 
             data.slip44_accounts
                 .entry(slip44)

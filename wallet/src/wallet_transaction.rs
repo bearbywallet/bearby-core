@@ -7,6 +7,7 @@ use proto::tx::{TransactionReceipt, TransactionRequest};
 use secrecy::SecretString;
 
 use crate::bitcoin_wallet::BitcoinWallet;
+use crate::monero_wallet::MoneroWallet;
 use crate::{wallet_crypto::WalletCrypto, Wallet};
 
 #[async_trait]
@@ -56,6 +57,11 @@ impl WalletTransaction for Wallet {
             {
                 return self
                     .sign_btc_multi_input(tx, metadata, btc_meta, seed_bytes, passphrase)
+                    .await;
+            }
+            TransactionRequest::Monero((monero_req, metadata)) => {
+                return self
+                    .sign_monero_transaction(monero_req, metadata, seed_bytes, passphrase)
                     .await;
             }
             other => other,

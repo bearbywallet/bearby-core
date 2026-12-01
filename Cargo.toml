@@ -54,6 +54,13 @@ solana-pubkey.workspace = true
 solana-system-interface.workspace = true
 spl-associated-token-account.workspace = true
 spl-token.workspace = true
+monero-oxide.workspace = true
+monero-wallet.workspace = true
+monero-address.workspace = true
+monero-interface.workspace = true
+monero-daemon-rpc.workspace = true
+polyseed.workspace = true
+monero-seed.workspace = true
 zilpay = { path = "./zilpay" }
 errors = { path = "./errors" }
 background = { path = "./background" }
@@ -116,6 +123,35 @@ solana-message = { version = "3", features = ["serde", "bincode"] }
 solana-system-interface = { version = "3", features = ["bincode", "std"] }
 spl-token = { version = "9", features = ["no-entrypoint"] }
 spl-associated-token-account = { version = "8", features = ["no-entrypoint"] }
+monero-oxide = { git = "https://github.com/monero-oxide/monero-oxide.git", branch = "fcmp++" }
+monero-wallet = { git = "https://github.com/monero-oxide/monero-oxide.git", branch = "fcmp++" }
+monero-address = { git = "https://github.com/monero-oxide/monero-oxide.git", branch = "fcmp++" }
+monero-interface = { git = "https://github.com/monero-oxide/monero-oxide.git", branch = "fcmp++" }
+monero-daemon-rpc = { git = "https://github.com/monero-oxide/monero-oxide.git", branch = "fcmp++" }
+monero-epee = { git = "https://github.com/monero-oxide/monero-oxide.git", branch = "fcmp++" }
+polyseed = { git = "https://github.com/monero-oxide/monero-wallet-util.git", branch = "main" }
+monero-seed = { git = "https://github.com/monero-oxide/monero-wallet-util.git", branch = "main" }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+rand_core_06 = { package = "rand_core", version = "0.6", features = ["std", "getrandom"] }
+
+[profile.dev.package]
+subtle = { opt-level = 3 }
+sha3 = { opt-level = 3 }
+blake2 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+crypto-bigint = { opt-level = 3 }
+dalek-ff-group = { opt-level = 3 }
+multiexp = { opt-level = 3 }
+monero-io = { opt-level = 3 }
+monero-primitives = { opt-level = 3 }
+monero-ed25519 = { opt-level = 3 }
+monero-mlsag = { opt-level = 3 }
+monero-clsag = { opt-level = 3 }
+monero-borromean = { opt-level = 3 }
+monero-bulletproofs-generators = { opt-level = 3 }
+monero-bulletproofs = { opt-level = 3 }
+monero-oxide = { opt-level = 3 }
+monero-wallet = { opt-level = 3 }
 
 [dev-dependencies]
 mockito = "1.7.2"

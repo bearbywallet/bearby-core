@@ -17,6 +17,7 @@ pub enum PubKey {
     Secp256k1Bitcoin(([u8; PUB_KEY_SIZE], bitcoin::Network, bitcoin::AddressType)), // Bitcoin
     Secp256k1Tron([u8; PUB_KEY_SIZE]),      // Tron
     Ed25519Solana(Pubkey),                  // Solana
+    Ed25519Monero(([u8; ED25519_PUB_KEY_SIZE], [u8; ED25519_PUB_KEY_SIZE], u8)), // Monero (spend, view, net)
 }
 
 impl PubKey {
@@ -51,6 +52,7 @@ impl PubKey {
             PubKey::Secp256k1Bitcoin((v, _, _)) => v,
             PubKey::Secp256k1Tron(v) => v,
             PubKey::Ed25519Solana(v) => v.as_ref(),
+            PubKey::Ed25519Monero((spend, _, _)) => spend,
         }
     }
 
@@ -87,6 +89,12 @@ impl PubKey {
             PubKey::Secp256k1Tron(pk) => {
                 let mut result = vec![4u8];
                 result.extend_from_slice(pk);
+                Ok(result)
+            }
+            PubKey::Ed25519Monero((spend, view, network)) => {
+                let mut result = vec![5u8, *network];
+                result.extend_from_slice(spend);
+                result.extend_from_slice(view);
                 Ok(result)
             }
         }
@@ -204,6 +212,20 @@ impl TryFrom<&[u8]> for PubKey {
 
                 Ok(PubKey::Secp256k1Bitcoin((key_data, network, addr_type)))
             }
+            5 => {
+                // Monero: 1 (tag) + 1 (net) + 32 (spend) + 32 (view)
+                if slice.len() != 2 + ED25519_PUB_KEY_SIZE * 2 {
+                    return Err(PubKeyError::InvalidLength);
+                }
+                let network = slice[1];
+                let spend: [u8; ED25519_PUB_KEY_SIZE] = slice[2..2 + ED25519_PUB_KEY_SIZE]
+                    .try_into()
+                    .map_err(|_| PubKeyError::InvalidLength)?;
+                let view: [u8; ED25519_PUB_KEY_SIZE] = slice[2 + ED25519_PUB_KEY_SIZE..]
+                    .try_into()
+                    .map_err(|_| PubKeyError::InvalidLength)?;
+                Ok(PubKey::Ed25519Monero((spend, view, network)))
+            }
             _ => Err(PubKeyError::InvalidKeyType),
         }
     }
@@ -217,6 +239,7 @@ impl AsRef<[u8]> for PubKey {
             PubKey::Secp256k1Bitcoin((data, _, _)) => data,
             PubKey::Secp256k1Tron(data) => data,
             PubKey::Ed25519Solana(data) => data.as_ref(),
+            PubKey::Ed25519Monero((spend, _, _)) => spend,
         }
     }
 }

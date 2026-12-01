@@ -164,6 +164,42 @@ impl TokensManagement for Background {
 
                 Ok(txn)
             }
+            Address::Ed25519Monero(_) => {
+                use wallet::monero_wallet::MoneroWallet;
+                if !token.native {
+                    return Err(BackgroundError::TokenError(
+                        errors::token::TokenError::ABIError(
+                            "Monero does not support non-native tokens".to_string(),
+                        ),
+                    ));
+                }
+                let amount_pico = amount.to::<u64>();
+                let mut found: Option<(&wallet::Wallet, usize)> = None;
+                for w in &self.wallets {
+                    let data = w.get_wallet_data()?;
+                    let accounts = data.get_accounts()?;
+                    if let Some(idx) = accounts.iter().position(|a| a.addr == sender.addr) {
+                        found = Some((w, idx));
+                        break;
+                    }
+                }
+                let (wallet_ref, account_index) = found.ok_or_else(|| {
+                    BackgroundError::WalletError(errors::wallet::WalletErrors::BincodeError(
+                        "Monero sender not found in any wallet".to_string(),
+                    ))
+                })?;
+
+                let txn = wallet_ref
+                    .build_unsigned_monero_transaction(
+                        &provider,
+                        account_index,
+                        to,
+                        amount_pico,
+                        metadata,
+                    )
+                    .await?;
+                Ok(txn)
+            }
             Address::Secp256k1Keccak256(_) => {
                 let transfer_request = if token.native {
                     erc20_payment()
@@ -408,6 +444,10 @@ impl TokensManagement for Background {
                     println!("[sync_ftokens_balances] btc chains missing, skipping: {e:?}");
                 }
             }
+        } else if provider.config.slip_44 == crypto::slip44::MONERO {
+            use wallet::monero_wallet::MoneroWallet;
+            w.sync_monero_account(&provider, data.selected_account, matching_tokens)
+                .await?;
         } else {
             let addresses: Vec<&Address> = vec![&selected_account.addr];
             provider

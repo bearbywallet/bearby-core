@@ -307,6 +307,78 @@ pub fn update_tx_from_params(
                 }
             }
         }
+        TransactionRequest::Monero((ref mut monero_tx, _metadata)) => {
+            if params.current == U256::ZERO {
+                return Ok(());
+            }
+            let new_fee: u64 = params
+                .current
+                .try_into()
+                .map_err(|_| TransactionErrors::ConvertTxError("Fee overflow".to_string()))?;
+
+            // Select matching fee_per_weight & priority tier from estimated fee_history
+            let (priority, rate_pw) = if params.current == params.slow
+                && params.fee_history.base_fee > U256::ZERO
+            {
+                (0u8, params.fee_history.base_fee.to::<u64>())
+            } else if params.current == params.fast && params.fee_history.max_fee > U256::ZERO {
+                (2u8, params.fee_history.max_fee.to::<u64>())
+            } else {
+                let market_pw = if params.fee_history.priority_fee > U256::ZERO {
+                    params.fee_history.priority_fee.to::<u64>()
+                } else {
+                    params.gas_price.to::<u64>()
+                };
+                (1u8, market_pw)
+            };
+
+            if rate_pw > 0 {
+                monero_tx.fee_per_weight = rate_pw;
+            }
+            let mask = params.max_priority_fee.to::<u64>();
+            if mask > 0 {
+                monero_tx.quantization_mask = mask;
+            }
+            monero_tx.priority = priority;
+            monero_tx.fee = new_fee;
+
+            let total_in: u64 = monero_tx
+                .serialized_inputs
+                .iter()
+                .filter_map(|raw| {
+                    let mut slice = raw.as_slice();
+                    monero_wallet::OutputWithDecoys::read(&mut slice)
+                        .ok()
+                        .map(|i| i.commitment().amount)
+                })
+                .fold(0u64, |acc, v| acc.saturating_add(v));
+
+            if total_in > 0 {
+                if monero_tx.is_sweep {
+                    let sweep_amt = total_in.checked_sub(new_fee).ok_or_else(|| {
+                        TransactionErrors::ConvertTxError(
+                            "Insufficient Monero balance for selected fee tier".to_string(),
+                        )
+                    })?;
+                    if sweep_amt == 0 {
+                        return Err(TransactionErrors::ConvertTxError(
+                            "Insufficient Monero balance for selected fee tier".to_string(),
+                        ));
+                    }
+                    monero_tx.amount = sweep_amt;
+                    monero_tx.change_amount = 0;
+                } else {
+                    let new_change = total_in
+                        .checked_sub(monero_tx.amount.saturating_add(new_fee))
+                        .ok_or_else(|| {
+                            TransactionErrors::ConvertTxError(
+                                "Insufficient Monero inputs for amount + selected fee".to_string(),
+                            )
+                        })?;
+                    monero_tx.change_amount = new_change;
+                }
+            }
+        }
     }
 
     Ok(())
@@ -399,6 +471,9 @@ impl TransactionsManagement for Background {
             Address::Ed25519Solana(_) => Err(BackgroundError::BincodeError(
                 "Personal sign not supported for Solana".to_string(),
             ))?,
+            Address::Ed25519Monero(_) => Err(BackgroundError::BincodeError(
+                "Personal sign not supported for Monero".to_string(),
+            ))?,
         }
     }
 
@@ -476,6 +551,11 @@ impl TransactionsManagement for Background {
                 key_pair.sign_hash(&hash)?
             }
             Address::Ed25519Solana(_) => key_pair.sign_message(decode_message_payload(message).as_ref())?,
+            Address::Ed25519Monero(_) => {
+                return Err(BackgroundError::WalletError(
+                    WalletErrors::InvalidHexToWalletType,
+                ));
+            }
         };
         let pub_key = key_pair.get_pubkey()?;
 
@@ -529,6 +609,16 @@ impl TransactionsManagement for Background {
         let data = wallet.get_wallet_data()?;
         let provider = self.get_provider(data.chain_hash)?;
         let txns = provider.broadcast_signed_transactions(txns).await?;
+        for receipt in &txns {
+            if let TransactionReceipt::Monero((monero_receipt, _)) = receipt {
+                use wallet::monero_wallet::MoneroWallet;
+                let _ = wallet.mark_monero_outputs_spent(
+                    monero_receipt.account_index,
+                    data.chain_hash,
+                    monero_receipt,
+                );
+            }
+        }
         let history = txns
             .into_iter()
             .map(HistoricalTransaction::try_from)

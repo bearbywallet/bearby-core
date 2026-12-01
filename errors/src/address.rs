@@ -67,6 +67,9 @@ pub enum AddressError {
     #[error("Invalid Solana address: {0}")]
     InvalidSolanaAddress(String),
 
+    #[error("Invalid Monero address: {0}")]
+    InvalidMoneroAddress(String),
+
     #[error("Not implemented")]
     NotImpl,
 

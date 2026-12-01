@@ -38,7 +38,10 @@ impl FromStr for QRcodeScanResult {
             .filter_map(|param| param.split_once('='))
             .collect();
 
-        let amount = params.get("amount").map(|&s| s.to_string());
+        let amount = params
+            .get("amount")
+            .or_else(|| params.get("tx_amount"))
+            .map(|&s| s.to_string());
         if let Some(ref amt) = amount {
             if !validate_amount(amt) {
                 return Err(QRCodeError::InvalidAmount);

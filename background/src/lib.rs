@@ -28,6 +28,21 @@ pub struct BackgroundBip39Params<'a> {
 }
 
 #[derive(Debug)]
+pub struct BackgroundMoneroSeedParams<'a> {
+    pub password: &'a SecretString,
+    pub phrase: &'a SecretString,
+    pub derivation_type: u8,
+    pub restore_height: Option<u64>,
+    pub is_restore: bool,
+    pub wallet_name: String,
+    pub biometric_type: AuthMethod,
+    pub wallet_settings: WalletSettings,
+    pub accounts: &'a [(usize, String)],
+    pub chain_hash: u64,
+    pub ftokens: Vec<FToken>,
+}
+
+#[derive(Debug)]
 pub struct BackgroundSKParams<'a> {
     pub password: &'a SecretString,
     pub secret_key: SecretKey,

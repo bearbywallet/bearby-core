@@ -63,6 +63,9 @@ pub enum KeyPairError {
 
     #[error("Solana keys do not support EIP712 or hash signing")]
     InvalidEd25519Solana,
+
+    #[error("Monero keys do not support this signing operation")]
+    InvalidEd25519Monero,
 }
 
 #[derive(Debug, Error, PartialEq)]

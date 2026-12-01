@@ -164,6 +164,13 @@ impl ProvidersManagement for Background {
             }
         }
 
+        let new_slip44 = provider.config.slip_44;
+        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39
+            && new_slip44 != slip44::MONERO
+        {
+            return Err(WalletErrors::InvalidAccountType.into());
+        }
+
         for provider_ftoken in &provider.config.ftokens {
             let exists = ftokens.iter().any(|t| {
                 t.addr == provider_ftoken.addr && t.chain_hash == provider_ftoken.chain_hash
@@ -173,8 +180,43 @@ impl ProvidersManagement for Background {
             }
         }
 
-        let new_slip44 = provider.config.slip_44;
         let new_bip = DerivationPath::default_bip(new_slip44);
+
+        // If switching onto Monero mid-session (provider newly added), ensure accounts & cache exist.
+        if new_slip44 == slip44::MONERO {
+            let has_accounts = data
+                .slip44_accounts
+                .get(&slip44::MONERO)
+                .and_then(|m| m.get(&new_bip))
+                .is_some_and(|v| !v.is_empty());
+            if !has_accounts {
+                if let Some(seed) =
+                    wallet::monero_wallet::get_unlocked_xmr_session(&wallet.wallet_address)
+                {
+                    use wallet::wallet_account::AccountManagement;
+                    let _ = wallet.ensure_chain_accounts(
+                        &mut data,
+                        slip44::MONERO,
+                        None,
+                        &seed,
+                        &wallet::empty_passphrase(),
+                    );
+                }
+            }
+            if let Some(xmr_net) = provider.config.monero_network() {
+                if let Some(accs) = data
+                    .slip44_accounts
+                    .get_mut(&slip44::MONERO)
+                    .and_then(|m| m.get_mut(&new_bip))
+                {
+                    for acc in accs.iter_mut() {
+                        if let Ok(re_encoded) = acc.addr.re_encode_monero_network(xmr_net) {
+                            acc.addr = re_encoded;
+                        }
+                    }
+                }
+            }
+        }
 
         data.slip44 = new_slip44;
         data.bip = new_bip;
@@ -191,6 +233,19 @@ impl ProvidersManagement for Background {
 
         wallet.save_wallet_data(&data)?;
         wallet.save_ftokens(&ftokens)?;
+
+        if new_slip44 == slip44::MONERO {
+            if let Some(seed) =
+                wallet::monero_wallet::get_unlocked_xmr_session(&wallet.wallet_address)
+            {
+                use wallet::monero_wallet::MoneroWallet;
+                for idx in 0..new_count.max(1) {
+                    let _ = wallet
+                        .init_monero_cache(idx, chain_hash, &seed, None, None, false, None)
+                        .await;
+                }
+            }
+        }
 
         // BTC address chains are keyed by chain_hash; a provider added or edited
         // mid-session (hash change) has none until the next unlock. Regenerate from
