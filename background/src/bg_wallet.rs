@@ -966,6 +966,20 @@ impl Background {
             }
         }
 
+        if let Ok(active_prov) = self.get_provider(data.chain_hash) {
+            if let Some(xmr_net) = active_prov.config.monero_network() {
+                if let Some(bip_map) = data.slip44_accounts.get_mut(&crypto::slip44::MONERO) {
+                    for accounts in bip_map.values_mut() {
+                        for acc in accounts.iter_mut() {
+                            if let Ok(reencoded) = acc.addr.re_encode_monero_network(xmr_net) {
+                                acc.addr = reencoded;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         wallet.save_wallet_data(&data)?;
 
         // BTC address chains: generate for EVERY BTC provider's chain_hash

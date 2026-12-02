@@ -16,6 +16,7 @@ use config::{
 };
 use crypto::slip44;
 use errors::background::BackgroundError;
+use network::{common::Provider, provider::NetworkProvider};
 use pqbip39::mnemonic::Mnemonic;
 use proto::btc_utils::AddressChain;
 use rpc::network_config::ChainConfig;
@@ -420,6 +421,8 @@ impl StorageManagement for Background {
             storage.flush()?;
         }
 
+        migrate_deprecated_monero_testnet(&storage, &wallets);
+
         Ok(Self { storage, wallets })
     }
 
@@ -442,6 +445,76 @@ impl StorageManagement for Background {
 
         Ok(())
     }
+}
+
+fn migrate_deprecated_monero_testnet(storage: &Arc<LocalStorage>, wallets: &[Wallet]) {
+    let mut providers = NetworkProvider::load_network_configs(Arc::clone(storage));
+    let old_hash = providers
+        .iter()
+        .find(|p| {
+            p.config.slip_44 == slip44::MONERO
+                && p.config.chain_ids == [1, 0]
+                && p.config.testnet == Some(true)
+                && p.config.ftokens.iter().any(|t| t.symbol == "tXMR")
+        })
+        .map(|p| p.config.hash());
+    let stagenet = providers
+        .iter()
+        .find(|p| p.config.slip_44 == slip44::MONERO && p.config.chain_ids == [2, 0])
+        .map(|p| (p.config.hash(), p.config.ftokens.clone()));
+
+    let (Some(old_hash), Some((stagenet_hash, stagenet_ftokens))) = (old_hash, stagenet) else {
+        return;
+    };
+
+    for wallet in wallets {
+        if let Ok(mut data) = wallet.get_wallet_data() {
+            let mut changed = false;
+
+            if data.chain_hash == old_hash {
+                data.chain_hash = stagenet_hash;
+                changed = true;
+                if let Ok(mut ftokens) = wallet.get_ftokens() {
+                    ftokens.retain(|t| t.chain_hash != old_hash);
+                    for tok in &stagenet_ftokens {
+                        if !ftokens
+                            .iter()
+                            .any(|t| t.chain_hash == tok.chain_hash && t.symbol == tok.symbol)
+                        {
+                            ftokens.push(tok.clone());
+                        }
+                    }
+                    let _ = wallet.save_ftokens(&ftokens);
+                }
+            }
+
+            if let Some(bip_map) = data.slip44_accounts.get_mut(&slip44::MONERO) {
+                for accounts in bip_map.values_mut() {
+                    for acc in accounts.iter_mut() {
+                        if acc.addr.get_monero_network().ok()
+                            == Some(monero_address::Network::Testnet)
+                        {
+                            if let Ok(reencoded) = acc
+                                .addr
+                                .re_encode_monero_network(monero_address::Network::Stagenet)
+                            {
+                                acc.addr = reencoded;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if changed {
+                let _ = wallet.save_wallet_data(&data);
+            }
+        }
+    }
+
+    providers.retain(|p| p.config.hash() != old_hash);
+    let _ = NetworkProvider::save_network_configs(&providers, Arc::clone(storage));
+    let _ = storage.flush();
 }
 
 #[cfg(test)]

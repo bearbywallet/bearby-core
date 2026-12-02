@@ -244,6 +244,18 @@ impl AccountManagement for Wallet {
                                         && p.config.slip_44 == slip44::MONERO
                                 })
                                 .or_else(|| {
+                                    providers.iter().find(|p| {
+                                        p.config.slip_44 == slip44::MONERO
+                                            && p.config.testnet != Some(true)
+                                    })
+                                })
+                                .or_else(|| {
+                                    providers.iter().find(|p| {
+                                        p.config.slip_44 == slip44::MONERO
+                                            && p.config.chain_ids[0] == 2
+                                    })
+                                })
+                                .or_else(|| {
                                     providers.iter().find(|p| p.config.slip_44 == slip44::MONERO)
                                 })
                                 .and_then(|p| p.config.monero_network())
@@ -433,6 +445,16 @@ impl AccountManagement for Wallet {
                 chains
                     .iter()
                     .find(|c| c.hash() == wallet_chain_hash)
+                    .unwrap_or(chain)
+            } else if slip44 == crypto::slip44::MONERO {
+                chains
+                    .iter()
+                    .find(|c| c.slip_44 == crypto::slip44::MONERO && c.testnet != Some(true))
+                    .or_else(|| {
+                        chains
+                            .iter()
+                            .find(|c| c.slip_44 == crypto::slip44::MONERO && c.chain_ids[0] == 2)
+                    })
                     .unwrap_or(chain)
             } else {
                 chain

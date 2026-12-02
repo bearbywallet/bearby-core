@@ -804,12 +804,17 @@ impl MoneroWallet for Wallet {
         let data = self.get_wallet_data()?;
         let account = data.get_account(account_index)?;
         let from_str = account.addr.auto_format();
-        let to_str = to.auto_format();
+        let to_str = to.auto_format().trim().to_string();
 
         // Validate recipient belongs to the active Monero network!
         let recipient = MoneroAddress::from_str(network, &to_str).map_err(|e| {
+            let preview = if to_str.is_ascii() && to_str.len() > 16 {
+                format!("{}..{}", &to_str[..6], &to_str[to_str.len() - 6..])
+            } else {
+                to_str.clone()
+            };
             WalletErrors::BincodeError(format!(
-                "Recipient address is not valid for {network:?}: {e}"
+                "Recipient address ({preview}) is not valid for {network:?}: {e}"
             ))
         })?;
 
@@ -1346,5 +1351,26 @@ mod tests_monero_wallet {
         assert!(!decoded.explicit_restore_height);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_monero_stagenet_recipient_54ablk_parses_cleanly() {
+        let raw = "54abLKJkoQ8cUyHc7JrrJo7inMuzHv1vhVTjx3VDsytm2oAkg2VYo8KZAH7PaWWG1NCF4SVp1uxBAgvSMNdqiUejHwfQ5Xh";
+        let addr = Address::from_str_hex(raw).expect("valid Stagenet address");
+        assert_eq!(addr.get_monero_network().unwrap(), MoneroNetwork::Stagenet);
+        assert!(MoneroAddress::from_str(MoneroNetwork::Stagenet, &addr.auto_format()).is_ok());
+
+        let as_testnet = addr
+            .re_encode_monero_network(MoneroNetwork::Testnet)
+            .expect("re-encode to Testnet");
+        assert_eq!(
+            as_testnet.get_monero_network().unwrap(),
+            MoneroNetwork::Testnet
+        );
+
+        let back_to_stagenet = as_testnet
+            .re_encode_monero_network(MoneroNetwork::Stagenet)
+            .expect("re-encode back to Stagenet");
+        assert_eq!(back_to_stagenet.auto_format(), raw);
     }
 }
