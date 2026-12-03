@@ -343,7 +343,7 @@ impl MoneroWallet for Wallet {
                 if is_phr && passphrase.expose_secret().is_empty() {
                     return Err(WalletErrors::PassphraseIsNone);
                 }
-                match data.derivation_type {
+                match data.monero_seed_type() {
                     DERIVATION_POLYSEED => {
                         let phrase = self.reveal_phrase_string(seed_bytes)?;
                         let (priv_s, priv_v, pub_s, _, _) =

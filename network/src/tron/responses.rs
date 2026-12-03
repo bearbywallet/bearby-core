@@ -60,6 +60,8 @@ pub struct TriggerContractResponse {
     /// Return data from a constant (read-only) call: array of hex words, one per call frame.
     #[serde(default)]
     pub constant_result: Vec<String>,
+    #[serde(default, alias = "Error")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -122,4 +124,8 @@ pub struct AccountResponse {
     /// Absent/None for unactivated accounts (node returns {} with no address field).
     #[serde(default)]
     pub address: Option<String>,
+    #[serde(default)]
+    pub balance: i64,
+    #[serde(default, alias = "Error")]
+    pub error: Option<String>,
 }

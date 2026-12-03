@@ -35,12 +35,44 @@ where
         })
     }
 
+    fn is_retryable_jsonrpc_error_obj(err_obj: &Value) -> bool {
+        let code = err_obj.get("code").and_then(|c| c.as_i64());
+        let msg = err_obj
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if msg.contains("revert") {
+            return false;
+        }
+
+        matches!(code, Some(-32700 | -32600 | -32601 | -32603 | -32005))
+            || msg.contains("does not support constant")
+            || msg.contains("rate limit")
+            || msg.contains("too many requests")
+    }
+
+    fn has_retryable_jsonrpc_error(val: &Value) -> bool {
+        match val {
+            Value::Array(items) => items.iter().any(|item| {
+                item.get("error")
+                    .is_some_and(Self::is_retryable_jsonrpc_error_obj)
+            }),
+            Value::Object(_) => val
+                .get("error")
+                .is_some_and(Self::is_retryable_jsonrpc_error_obj),
+            _ => false,
+        }
+    }
+
     async fn req_evm<SR>(&self, payloads: Value) -> Result<SR>
     where
         SR: DeserializeOwned + Debug,
     {
         const TIME_OUT_SEC: u64 = 5;
         let mut last_error = None;
+        let mut fallback_value: Option<Value> = None;
         let mut errors = String::with_capacity(200);
 
         let is_tron = self.network.get_slip44() == TRON;
@@ -79,42 +111,72 @@ where
                 .await;
 
             match res {
-                Ok(response) => match response.text().await {
-                    Ok(text) => {
-                        let result = if is_batch {
-                            let parsed = serde_json::from_str::<Vec<Value>>(&text);
-                            match parsed {
-                                Ok(mut values) => {
+                Ok(response) => {
+                    let status = response.status();
+                    match response.text().await {
+                        Ok(text) => {
+                            if !status.is_success() {
+                                errors.push_str(&format!("HTTP {}: {}. ", status, text));
+                                last_error = Some(RpcError::BadRequest(errors.to_string()));
+                                continue;
+                            }
+
+                            let raw_value = if is_batch {
+                                serde_json::from_str::<Vec<Value>>(&text).map(|mut values| {
                                     values.sort_by_key(|v| {
                                         v.get("id").and_then(|i| i.as_u64()).unwrap_or(0)
                                     });
-                                    serde_json::from_value::<SR>(Value::Array(values))
+                                    Value::Array(values)
+                                })
+                            } else {
+                                serde_json::from_str::<Value>(&text)
+                            };
+
+                            match raw_value {
+                                Ok(val) => {
+                                    if Self::has_retryable_jsonrpc_error(&val) {
+                                        if fallback_value.is_none() {
+                                            fallback_value = Some(val);
+                                        }
+                                        continue;
+                                    }
+                                    match serde_json::from_value::<SR>(val) {
+                                        Ok(json) => return Ok(json),
+                                        Err(e) => {
+                                            errors.push_str(&format!(
+                                                "Failed to parse JSON: {}. Response: {}",
+                                                e, text
+                                            ));
+                                            last_error =
+                                                Some(RpcError::InvalidJson(errors.to_string()));
+                                        }
+                                    }
                                 }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            serde_json::from_str::<SR>(&text)
-                        };
-                        match result {
-                            Ok(json) => return Ok(json),
-                            Err(e) => {
-                                errors.push_str(&format!(
-                                    "Failed to parse JSON: {}. Response: {}",
-                                    e, text
-                                ));
-                                last_error = Some(RpcError::InvalidJson(errors.to_string()));
+                                Err(e) => {
+                                    errors.push_str(&format!(
+                                        "Failed to parse JSON: {}. Response: {}",
+                                        e, text
+                                    ));
+                                    last_error = Some(RpcError::InvalidJson(errors.to_string()));
+                                }
                             }
                         }
+                        Err(e) => {
+                            errors.push_str(&format!("Failed to get response text: {}", e));
+                            last_error = Some(RpcError::BadRequest(errors.to_string()));
+                        }
                     }
-                    Err(e) => {
-                        errors.push_str(&format!("Failed to get response text: {}", e));
-                        last_error = Some(RpcError::BadRequest(errors.to_string()));
-                    }
-                },
+                }
                 Err(e) => {
                     errors.push_str(&format!("Request failed: {}", e));
                     last_error = Some(RpcError::BadRequest(errors.to_string()));
                 }
+            }
+        }
+
+        if let Some(val) = fallback_value {
+            if let Ok(json) = serde_json::from_value::<SR>(val) {
+                return Ok(json);
             }
         }
 

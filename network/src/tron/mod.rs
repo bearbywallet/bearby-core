@@ -1,12 +1,16 @@
 mod responses;
 
-use crate::evm::{GasFeeHistory, RequiredTxParams};
+use crate::evm::{EvmOperations, GasFeeHistory, RequiredTxParams};
 use crate::provider::NetworkProvider;
 use crate::Result;
+use alloy::dyn_abi::{DynSolValue, FunctionExt, JsonAbiExt};
+use alloy::json_abi::JsonAbi;
 use alloy::primitives::U256;
 use async_trait::async_trait;
+use config::abi::ERC20_ABI;
 use errors::crypto::SignatureError;
 use errors::network::NetworkErrors;
+use errors::token::TokenError;
 use errors::tx::TransactionErrors;
 use prost::Message;
 use proto::address::Address;
@@ -16,8 +20,11 @@ use proto::tx::{TransactionReceipt, TransactionRequest};
 use rand::seq::SliceRandom;
 use reqwest::Client;
 use responses::*;
+use rpc::common::NetworkConfigTrait;
 use serde_json::json;
+use std::collections::HashMap;
 use std::time::Duration;
+use token::ft::FToken;
 
 const TRON_REQUEST_TIMEOUT_SECS: u64 = 8;
 const TRON_TOTAL_TIMEOUT_SECS: u64 = 60;
@@ -245,12 +252,58 @@ impl TronHttpClient {
 impl NetworkProvider {
     fn tron_endpoints(&self) -> Vec<String> {
         self.config
-            .rpc
+            .nodes()
             .iter()
             .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
             .cloned()
             .collect()
     }
+
+    async fn tron_get_native_balance(&self, account: &Address) -> Result<U256> {
+        tron_retry!(self, "get_account_balance", |client| {
+            let resp = client.get_account(account).await?;
+            if let Some(err) = &resp.error {
+                if !err.is_empty() {
+                    return Err(NetworkErrors::RPCError(err.clone()));
+                }
+            }
+            Ok(U256::from(resp.balance.max(0) as u64))
+        })
+    }
+}
+
+fn decode_trc20_u256(bytes: &[u8]) -> U256 {
+    if bytes.is_empty() {
+        U256::ZERO
+    } else if bytes.len() >= 32 {
+        U256::from_be_slice(&bytes[..32])
+    } else {
+        U256::from_be_slice(bytes)
+    }
+}
+
+fn decode_trc20_string(
+    func: &alloy::json_abi::Function,
+    bytes: &[u8],
+) -> std::result::Result<String, TokenError> {
+    if let Ok(values) = func.abi_decode_output(bytes) {
+        if let Some(s) = values.first().and_then(|v| v.as_str()) {
+            return Ok(s.to_string());
+        }
+    }
+    if bytes.len() >= 32 {
+        let trimmed: Vec<u8> = bytes[..32]
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0)
+            .collect();
+        if !trimmed.is_empty() {
+            if let Ok(s) = String::from_utf8(trimmed) {
+                return Ok(s);
+            }
+        }
+    }
+    Err(TokenError::InvalidContractInit)
 }
 
 #[async_trait]
@@ -275,6 +328,12 @@ pub trait TronOperations {
         contract: &Address,
         data: Vec<u8>,
     ) -> Result<Vec<u8>>;
+    async fn tron_update_balances(
+        &self,
+        tokens: Vec<&mut FToken>,
+        accounts: &[&Address],
+    ) -> Result<()>;
+    async fn tron_ftoken_meta(&self, contract: Address, accounts: &[&Address]) -> Result<FToken>;
 }
 
 #[async_trait]
@@ -648,6 +707,11 @@ impl TronOperations for NetworkProvider {
                     0,
                 )
                 .await?;
+            if let Some(err) = &res.error {
+                if !err.is_empty() {
+                    return Err(NetworkErrors::RPCError(err.clone()));
+                }
+            }
             // TRON reports execution failures (revert, OutOfTime/OutOfEnergy) via `result.code`
             // and/or a non-empty `result.message`, leaving `constant_result` empty. Surface these
             // as errors instead of returning empty bytes: otherwise callers decode the empty payload
@@ -668,6 +732,173 @@ impl TronOperations for NetworkProvider {
             }
             let hex_str = res.constant_result.first().cloned().unwrap_or_default();
             alloy::hex::decode(&hex_str).map_err(|e| NetworkErrors::RPCError(e.to_string()))
+        })
+    }
+
+    async fn tron_update_balances(
+        &self,
+        mut tokens: Vec<&mut FToken>,
+        accounts: &[&Address],
+    ) -> Result<()> {
+        if tokens.is_empty() || accounts.is_empty() {
+            return Ok(());
+        }
+
+        let abi: JsonAbi = serde_json::from_str(ERC20_ABI)
+            .map_err(|e| TokenError::ABIError(format!("Failed to parse ERC20 ABI: {e}")))?;
+        let balance_of_fn = abi
+            .function("balanceOf")
+            .and_then(|f| f.first())
+            .ok_or_else(|| TokenError::ABIError("Function balanceOf not found".to_string()))?;
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (token_idx, token) in tokens.iter().enumerate() {
+            for &account in accounts {
+                let provider = NetworkProvider::new(self.config.clone());
+                let acc_owned = account.clone();
+                let acc_hash = account.to_hash();
+                let is_native = token.native;
+                let contract_addr = token.addr.clone();
+                let calldata = if is_native {
+                    Vec::new()
+                } else {
+                    balance_of_fn
+                        .abi_encode_input(&[DynSolValue::Address(account.to_alloy_addr())])
+                        .map_err(|e| TokenError::ABIError(e.to_string()))?
+                };
+
+                join_set.spawn(async move {
+                    let bal = if is_native {
+                        provider.tron_get_native_balance(&acc_owned).await?
+                    } else {
+                        let raw = provider
+                            .tron_constant_call(&acc_owned, &contract_addr, calldata)
+                            .await?;
+                        decode_trc20_u256(&raw)
+                    };
+                    Ok::<(usize, usize, U256), NetworkErrors>((token_idx, acc_hash, bal))
+                });
+            }
+        }
+
+        let mut fetched: Vec<(usize, usize, U256)> = Vec::new();
+        let mut native_http_err: Option<NetworkErrors> = None;
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(item)) => fetched.push(item),
+                Ok(Err(e)) => {
+                    native_http_err = Some(e);
+                    join_set.abort_all();
+                    break;
+                }
+                Err(e) => {
+                    native_http_err = Some(NetworkErrors::RPCError(e.to_string()));
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        }
+
+        if let Some(http_err) = native_http_err {
+            // Fall back to `/jsonrpc` if the user configured a JSON-RPC-only endpoint.
+            if self.evm_update_balances(tokens, accounts).await.is_ok() {
+                return Ok(());
+            }
+            return Err(http_err);
+        }
+
+        for (token_idx, acc_hash, bal) in fetched {
+            if let Some(tok) = tokens.get_mut(token_idx) {
+                tok.balances.insert(acc_hash, bal);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn tron_ftoken_meta(&self, contract: Address, accounts: &[&Address]) -> Result<FToken> {
+        let abi: JsonAbi = serde_json::from_str(ERC20_ABI)
+            .map_err(|e| TokenError::ABIError(format!("Failed to parse ERC20 ABI: {e}")))?;
+        let name_fn = abi
+            .function("name")
+            .and_then(|f| f.first())
+            .ok_or(TokenError::InvalidContractInit)?;
+        let symbol_fn = abi
+            .function("symbol")
+            .and_then(|f| f.first())
+            .ok_or(TokenError::InvalidContractInit)?;
+        let decimals_fn = abi
+            .function("decimals")
+            .and_then(|f| f.first())
+            .ok_or(TokenError::InvalidContractInit)?;
+        let balance_of_fn = abi
+            .function("balanceOf")
+            .and_then(|f| f.first())
+            .ok_or(TokenError::InvalidContractInit)?;
+
+        let name_data = name_fn
+            .abi_encode_input(&[])
+            .map_err(|e| TokenError::ABIError(e.to_string()))?;
+        let symbol_data = symbol_fn
+            .abi_encode_input(&[])
+            .map_err(|e| TokenError::ABIError(e.to_string()))?;
+        let decimals_data = decimals_fn
+            .abi_encode_input(&[])
+            .map_err(|e| TokenError::ABIError(e.to_string()))?;
+
+        let owner = accounts
+            .first()
+            .copied()
+            .cloned()
+            .unwrap_or_else(|| contract.clone());
+
+        let (name_res, symbol_res, decimals_res) = tokio::join!(
+            self.tron_constant_call(&owner, &contract, name_data),
+            self.tron_constant_call(&owner, &contract, symbol_data),
+            self.tron_constant_call(&owner, &contract, decimals_data),
+        );
+
+        let (name_raw, symbol_raw, decimals_raw) = match (name_res, symbol_res, decimals_res) {
+            (Ok(n), Ok(s), Ok(d)) => (n, s, d),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                if let Ok(evm_tok) = self.evm_ftoken_meta(contract, accounts).await {
+                    return Ok(evm_tok);
+                }
+                return Err(e);
+            }
+        };
+
+        let name = decode_trc20_string(name_fn, &name_raw)?;
+        let symbol = decode_trc20_string(symbol_fn, &symbol_raw)?;
+        if decimals_raw.is_empty() {
+            return Err(TokenError::InvalidContractInit.into());
+        }
+        let decimals_u256 = decode_trc20_u256(&decimals_raw);
+        let decimals: u8 = decimals_u256
+            .try_into()
+            .map_err(|_| TokenError::InvalidContractInit)?;
+
+        let mut balances: HashMap<usize, U256> = HashMap::with_capacity(accounts.len());
+        for &account in accounts {
+            let calldata = balance_of_fn
+                .abi_encode_input(&[DynSolValue::Address(account.to_alloy_addr())])
+                .map_err(|e| TokenError::ABIError(e.to_string()))?;
+            let raw = self.tron_constant_call(account, &contract, calldata).await?;
+            balances.insert(account.to_hash(), decode_trc20_u256(&raw));
+        }
+
+        Ok(FToken {
+            balances,
+            name,
+            symbol,
+            decimals,
+            addr: contract,
+            logo: None,
+            default: false,
+            native: false,
+            chain_hash: self.config.hash(),
+            rate: 0f64,
         })
     }
 }
@@ -803,5 +1034,152 @@ mod tests {
         assert!(params.slow < params.market);
         assert!(params.market < params.fast);
         assert_eq!(params.slow, params.tx_estimate_gas);
+    }
+
+    #[tokio::test]
+    async fn test_tron_update_balances_retries_when_node_disables_constant() {
+        let mut bad_node = mockito::Server::new_async().await;
+        let mut good_node = mockito::Server::new_async().await;
+
+        let _bad_acc = bad_node
+            .mock("POST", "/wallet/getaccount")
+            .with_status(200)
+            .with_body(r#"{"Error":"this node does not support constant"}"#)
+            .create_async()
+            .await;
+        let _bad_const = bad_node
+            .mock("POST", "/wallet/triggerconstantcontract")
+            .with_status(200)
+            .with_body(r#"{"Error":"this node does not support constant"}"#)
+            .create_async()
+            .await;
+
+        let _good_acc = good_node
+            .mock("POST", "/wallet/getaccount")
+            .with_status(200)
+            .with_body(r#"{"address":"T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb","balance":42000000}"#)
+            .create_async()
+            .await;
+        let _good_const = good_node
+            .mock("POST", "/wallet/triggerconstantcontract")
+            .with_status(200)
+            .with_body(r#"{"result":{"result":true},"constant_result":["0000000000000000000000000000000000000000000000000000000005f5e100"]}"#)
+            .create_async()
+            .await;
+
+        let mut conf = gen_tron_testnet_conf();
+        conf.rpc = vec![bad_node.url(), good_node.url()];
+        conf.fallback_enabled = true;
+        let provider = NetworkProvider::new(conf.clone());
+
+        let account = Address::from_tron_address(test_data::tron_addresses::ADDR_0).unwrap();
+        let trc20_addr = Address::from_tron_address("TNuoKL1ni8aoshfFL1ASca1Gou9RXwAzfn").unwrap();
+        let mut native_trx = FToken {
+            name: "Tron".to_string(),
+            symbol: "TRX".to_string(),
+            decimals: 6,
+            addr: Address::from_tron_address("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb").unwrap(),
+            logo: None,
+            balances: HashMap::new(),
+            default: true,
+            native: true,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+        let mut usdt = FToken {
+            name: "USDT".to_string(),
+            symbol: "USDT".to_string(),
+            decimals: 6,
+            addr: trc20_addr,
+            logo: None,
+            balances: HashMap::new(),
+            default: false,
+            native: false,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+
+        provider
+            .update_balances(vec![&mut native_trx, &mut usdt], &[&account])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            native_trx.balances.get(&account.to_hash()),
+            Some(&U256::from(42_000_000u64))
+        );
+        assert_eq!(
+            usdt.balances.get(&account.to_hash()),
+            Some(&U256::from(100_000_000u64))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tron_jsonrpc_fallback_when_first_node_disables_constant() {
+        let mut bad_node = mockito::Server::new_async().await;
+        let mut good_node = mockito::Server::new_async().await;
+
+        // Simulate JSON-RPC-only custom endpoints (404 on /wallet/*) where node 0 disables constant.
+        let _bad_rpc = bad_node
+            .mock("POST", "/jsonrpc")
+            .with_status(200)
+            .with_body(
+                r#"[{"jsonrpc":"2.0","id":1,"result":"0x280de80"},{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"this node does not support constant","data":"{}"}}]"#,
+            )
+            .create_async()
+            .await;
+        let _good_rpc = good_node
+            .mock("POST", "/jsonrpc")
+            .with_status(200)
+            .with_body(
+                r#"[{"jsonrpc":"2.0","id":1,"result":"0x280de80"},{"jsonrpc":"2.0","id":2,"result":"0x0000000000000000000000000000000000000000000000000000000005f5e100"}]"#,
+            )
+            .create_async()
+            .await;
+
+        let mut conf = gen_tron_testnet_conf();
+        conf.rpc = vec![bad_node.url(), good_node.url()];
+        conf.fallback_enabled = true;
+        let provider = NetworkProvider::new(conf.clone());
+
+        let account = Address::from_tron_address(test_data::tron_addresses::ADDR_0).unwrap();
+        let mut native_trx = FToken {
+            name: "Tron".to_string(),
+            symbol: "TRX".to_string(),
+            decimals: 6,
+            addr: Address::from_tron_address("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb").unwrap(),
+            logo: None,
+            balances: HashMap::new(),
+            default: true,
+            native: true,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+        let mut usdt = FToken {
+            name: "USDT".to_string(),
+            symbol: "USDT".to_string(),
+            decimals: 6,
+            addr: Address::from_tron_address("TNuoKL1ni8aoshfFL1ASca1Gou9RXwAzfn").unwrap(),
+            logo: None,
+            balances: HashMap::new(),
+            default: false,
+            native: false,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+
+        provider
+            .update_balances(vec![&mut native_trx, &mut usdt], &[&account])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            native_trx.balances.get(&account.to_hash()),
+            Some(&U256::from(42_000_000u64))
+        );
+        assert_eq!(
+            usdt.balances.get(&account.to_hash()),
+            Some(&U256::from(100_000_000u64))
+        );
     }
 }

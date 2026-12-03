@@ -73,6 +73,45 @@ impl From<WalletDataV1> for WalletDataV2 {
 }
 
 impl WalletDataV2 {
+    /// Returns the Monero seed derivation type (`DERIVATION_BIP39 = 0`,
+    /// `DERIVATION_POLYSEED = 1`, `DERIVATION_MONERO_LEGACY = 2`).
+    ///
+    /// Legacy `WalletDataV2` records (and `.zp` keystores exported from them)
+    /// stored `DerivationType::to_u8()` (`0..=3`: Root/Account/AccountChange/AddressIndex)
+    /// in `derivation_type` for standard BIP39 and Ledger wallets. A wallet is only a
+    /// Monero-native seed wallet when it is a passphrase-less `SecretPhrase` wallet
+    /// created exclusively for `slip44::MONERO` with `DERIVATION_POLYSEED` or
+    /// `DERIVATION_MONERO_LEGACY`.
+    pub fn monero_seed_type(&self) -> u8 {
+        let has_non_monero_accounts = self
+            .slip44_accounts
+            .iter()
+            .any(|(&s, bip_map)| s != crypto::slip44::MONERO && bip_map.values().any(|v| !v.is_empty()));
+
+        if matches!(self.wallet_type, WalletTypes::SecretPhrase((_, false)))
+            && self.slip44 == crypto::slip44::MONERO
+            && !has_non_monero_accounts
+            && (self.derivation_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
+                || self.derivation_type == crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY)
+        {
+            self.derivation_type
+        } else {
+            crypto::monero_seed_utils::DERIVATION_BIP39
+        }
+    }
+
+    /// Normalizes legacy `DerivationType` values (`1..=3` on non-Monero-native wallets)
+    /// back to `DERIVATION_BIP39 (0)`. Returns `true` if `derivation_type` changed.
+    pub fn sanitize_legacy_derivation_type(&mut self) -> bool {
+        let canonical = self.monero_seed_type();
+        if self.derivation_type != canonical {
+            self.derivation_type = canonical;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn get_selected_account(&self) -> Result<&AccountV2, WalletErrors> {
         self.get_account(self.selected_account)
     }

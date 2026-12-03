@@ -68,11 +68,12 @@ impl WalletCrypto for Wallet {
                 let account = data.get_account(account_index)?;
 
                 // Handle Monero-native seeds (Polyseed / Legacy 25w) without parsing as BIP39.
-                if data.derivation_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
-                    || data.derivation_type == crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY
+                let seed_type = data.monero_seed_type();
+                if seed_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
+                    || seed_type == crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY
                 {
                     let phrase = self.reveal_phrase_string(seed_bytes)?;
-                    let (priv_s, priv_v, pub_s, pub_v) = if data.derivation_type
+                    let (priv_s, priv_v, pub_s, pub_v) = if seed_type
                         == crypto::monero_seed_utils::DERIVATION_POLYSEED
                     {
                         let (s, v, ps, pv, _) =
@@ -181,7 +182,7 @@ impl WalletCrypto for Wallet {
 
     fn reveal_phrase_string(&self, seed_bytes: &Argon2Seed) -> Result<SecretString> {
         let data = self.get_wallet_data()?;
-        if data.derivation_type == crypto::monero_seed_utils::DERIVATION_BIP39 {
+        if data.monero_seed_type() == crypto::monero_seed_utils::DERIVATION_BIP39 {
             return Ok(self.reveal_mnemonic(seed_bytes)?.to_phrase());
         }
 

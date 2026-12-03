@@ -103,6 +103,7 @@ impl StorageOperations for Wallet {
                 v2
             }
         };
+        let mut needs_save = data.sanitize_legacy_derivation_type();
         // Heal corrupted selected_account once — reset to 0, persist so next load is clean.
         let count = data
             .slip44_accounts
@@ -111,6 +112,9 @@ impl StorageOperations for Wallet {
             .map_or(0, |v| v.len());
         if count > 0 && data.selected_account >= count {
             data.selected_account = 0;
+            needs_save = true;
+        }
+        if needs_save {
             let _ = self.save_wallet_data(&data);
         }
         Ok(data)
@@ -121,7 +125,12 @@ impl StorageOperations for Wallet {
             .storage
             .get_versioned::<WalletDataV2>(self.wallet_address.as_slice())
         {
-            Ok(data) => Some(data),
+            Ok(mut data) => {
+                if data.sanitize_legacy_derivation_type() {
+                    let _ = self.save_wallet_data(&data);
+                }
+                Some(data)
+            }
             Err(_) => {
                 let v1: WalletDataV1 = self
                     .storage

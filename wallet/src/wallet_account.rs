@@ -175,18 +175,19 @@ impl AccountManagement for Wallet {
             .map(|(idx, name)| (idx, name.to_owned()))
             .collect();
 
-        let bip_map = data.slip44_accounts.entry(target_slip44).or_default();
-
         if missing.is_empty() {
             return Ok(());
         }
 
         // Monero-native seed wallets (Polyseed / Legacy 25w) only own Monero accounts.
-        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39
+        let seed_type = data.monero_seed_type();
+        if seed_type != crypto::monero_seed_utils::DERIVATION_BIP39
             && target_slip44 != slip44::MONERO
         {
             return Ok(());
         }
+
+        let bip_map = data.slip44_accounts.entry(target_slip44).or_default();
 
         match &data.wallet_type {
             WalletTypes::SecretKey => {
@@ -265,9 +266,11 @@ impl AccountManagement for Wallet {
                     monero_address::Network::Stagenet
                 };
 
-                if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39 {
+                if seed_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
+                    || seed_type == crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY
+                {
                     let phrase = self.reveal_phrase_string(seed_bytes)?;
-                    let (_, priv_view, pub_spend, _) = if data.derivation_type
+                    let (_, priv_view, pub_spend, _) = if seed_type
                         == crypto::monero_seed_utils::DERIVATION_POLYSEED
                     {
                         let (s, v, ps, pv, _) =
@@ -384,7 +387,10 @@ impl AccountManagement for Wallet {
     ) -> Result<()> {
         let mut data = self.get_wallet_data()?;
 
-        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39 {
+        let seed_type = data.monero_seed_type();
+        if seed_type == crypto::monero_seed_utils::DERIVATION_POLYSEED
+            || seed_type == crypto::monero_seed_utils::DERIVATION_MONERO_LEGACY
+        {
             let bip = crypto::bip49::DerivationPath::default_bip(slip44::MONERO);
             let already_exists = data
                 .slip44_accounts
@@ -396,7 +402,7 @@ impl AccountManagement for Wallet {
             }
             let phrase = self.reveal_phrase_string(seed_bytes)?;
             let (_, priv_view, pub_spend, _) =
-                if data.derivation_type == crypto::monero_seed_utils::DERIVATION_POLYSEED {
+                if seed_type == crypto::monero_seed_utils::DERIVATION_POLYSEED {
                     let (s, v, ps, pv, _) =
                         crypto::monero_seed_utils::derive_monero_keys_from_polyseed(&phrase)
                             .map_err(WalletErrors::BincodeError)?;

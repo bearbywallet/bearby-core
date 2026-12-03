@@ -165,7 +165,7 @@ impl ProvidersManagement for Background {
         }
 
         let new_slip44 = provider.config.slip_44;
-        if data.derivation_type != crypto::monero_seed_utils::DERIVATION_BIP39
+        if data.monero_seed_type() != crypto::monero_seed_utils::DERIVATION_BIP39
             && new_slip44 != slip44::MONERO
         {
             return Err(WalletErrors::InvalidAccountType.into());

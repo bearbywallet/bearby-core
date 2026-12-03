@@ -127,7 +127,8 @@ impl KeyStore {
             }
             1 => {
                 let warp = storage::data_warp::DataWarp::from_bytes(decrypted_data.into())?;
-                let keystore: KeyStore = codec::deserialize(&warp)?;
+                let mut keystore: KeyStore = codec::deserialize(&warp)?;
+                keystore.wallet_data.sanitize_legacy_derivation_type();
                 Ok(keystore)
             }
             _ => Err(BackgroundError::UnsupportedBackupVersion(version)),
@@ -207,12 +208,17 @@ impl StorageManagement for Background {
         )?;
         let cipher_proof = keychain.make_proof(&proof, &cipher_orders)?;
 
+        keystore.wallet_data.sanitize_legacy_derivation_type();
         keystore.wallet_data.biometric_type = biometric_type.clone();
+        let is_monero_native_seed = keystore.wallet_data.monero_seed_type()
+            != crypto::monero_seed_utils::DERIVATION_BIP39;
+        let mut saved_secret_keys: Vec<usize> = Vec::with_capacity(2);
 
         match &mut keystore.wallet_data.wallet_type {
             WalletTypes::Ledger(_) => {
                 let proof_key =
                     Wallet::safe_storage_save(&cipher_proof, Arc::clone(&self.storage))?;
+                saved_secret_keys.push(proof_key);
                 keystore.wallet_data.proof_key = proof_key;
             }
             WalletTypes::SecretKey => {
@@ -220,8 +226,10 @@ impl StorageManagement for Background {
                 let cipher_proof = keychain.make_proof(&proof, &cipher_orders)?;
                 let proof_key =
                     Wallet::safe_storage_save(&cipher_proof, Arc::clone(&self.storage))?;
+                saved_secret_keys.push(proof_key);
                 let cipher_entropy_key =
                     Wallet::safe_storage_save(&cipher_sk, Arc::clone(&self.storage))?;
+                saved_secret_keys.push(cipher_entropy_key);
 
                 keystore.wallet_data.proof_key = proof_key;
 
@@ -241,9 +249,7 @@ impl StorageManagement for Background {
                 let words = String::from_utf8(keystore.keys).map_err(|_| {
                     BackgroundError::Bip39Error(pqbip39::errors::Bip39Error::UnknownWord(0))
                 })?;
-                let raw_secret = if keystore.wallet_data.derivation_type
-                    != crypto::monero_seed_utils::DERIVATION_BIP39
-                {
+                let raw_secret = if is_monero_native_seed {
                     words.trim().as_bytes().to_vec()
                 } else {
                     let mnemonic = Mnemonic::parse_str_without_checksum(
@@ -255,8 +261,10 @@ impl StorageManagement for Background {
                 let cipher_entropy = keychain.encrypt(raw_secret, &cipher_orders)?;
                 let cipher_entropy_key =
                     Wallet::safe_storage_save(&cipher_entropy, Arc::clone(&self.storage))?;
+                saved_secret_keys.push(cipher_entropy_key);
                 let proof_key =
                     Wallet::safe_storage_save(&cipher_proof, Arc::clone(&self.storage))?;
+                saved_secret_keys.push(proof_key);
 
                 keystore.wallet_data.proof_key = proof_key;
                 *storage_key = cipher_entropy_key;
@@ -275,7 +283,12 @@ impl StorageManagement for Background {
             );
             let secert_bytes = SecretSlice::new(argon_seed.into());
 
-            session.create_session(secert_bytes).await?;
+            if let Err(err) = session.create_session(secert_bytes).await {
+                for key in saved_secret_keys {
+                    let _ = self.storage.remove(&usize::to_le_bytes(key));
+                }
+                return Err(err.into());
+            }
         }
 
         wallet.save_wallet_data(&keystore.wallet_data)?;
@@ -287,8 +300,21 @@ impl StorageManagement for Background {
 
         indicators.push(wallet.wallet_address);
         self.wallets.push(wallet);
-        self.sync_chain_accounts(self.wallets.len() - 1, &argon_seed)
-            .await?;
+        if let Err(err) = self
+            .sync_chain_accounts(self.wallets.len() - 1, &argon_seed)
+            .await
+        {
+            if let Some(failed_wallet) = self.wallets.pop() {
+                let _ = failed_wallet.clear_data();
+                let _ = failed_wallet.clear_ftokens();
+            }
+            for key in saved_secret_keys {
+                let _ = self.storage.remove(&usize::to_le_bytes(key));
+            }
+            wallet::monero_wallet::clear_unlocked_xmr_session(&wallet_address);
+            let _ = self.storage.flush();
+            return Err(err);
+        }
         self.save_indicators(indicators)?;
         self.storage.flush()?;
 
@@ -1307,5 +1333,162 @@ mod tests_background_storage {
             .await
             .unwrap();
         assert_eq!(bg.wallets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_derivation_type_wallet_unlock_and_keystore_restore_with_monero() {
+        use crypto::monero_seed_utils::{gen_polyseed_phrase, monero_address_from_view_keys};
+        use monero_address::Network as MoneroNetwork;
+        use proto::address::Address;
+
+        let (mut bg, _) = setup_test_background();
+        let eth_conf = gen_anvil_net_conf();
+        let password = SecretString::new(TEST_PASSWORD.into());
+
+        // Build an offline Monero Stagenet provider so sync_chain_accounts exercises XMR derivation.
+        let sample_poly = gen_polyseed_phrase();
+        let (_, pv, ps, _, _) =
+            crypto::monero_seed_utils::derive_monero_keys_from_polyseed(&sample_poly).unwrap();
+        let xmr_addr = monero_address_from_view_keys(ps, *pv, MoneroNetwork::Stagenet, 0).unwrap();
+        let mut xmr_conf = ChainConfig {
+            name: "Monero Stagenet".to_string(),
+            chain: "XMR".to_string(),
+            short_name: "monero".to_string(),
+            slip_44: slip44::MONERO,
+            testnet: Some(true),
+            chain_ids: [2, 0],
+            diff_block_time: 120,
+            rpc: vec!["http://127.0.0.1:1".to_string()],
+            ..Default::default()
+        };
+        xmr_conf.ftokens = vec![FToken {
+            name: "Monero".to_string(),
+            symbol: "sXMR".to_string(),
+            decimals: 12,
+            addr: Address::from_monero_address(&xmr_addr).unwrap(),
+            logo: None,
+            balances: std::collections::HashMap::new(),
+            native: true,
+            default: true,
+            chain_hash: xmr_conf.hash(),
+            rate: 0.0,
+        }];
+
+        bg.add_provider(eth_conf.clone()).unwrap();
+        let words = Background::gen_bip39(12).unwrap();
+        let accounts = [(0, "Account 0".to_string())];
+
+        bg.add_bip39_wallet(BackgroundBip39Params {
+            password: &password,
+            chain_hash: eth_conf.hash(),
+            mnemonic_str: &words,
+            mnemonic_check: true,
+            accounts: &accounts,
+            wallet_settings: Default::default(),
+            passphrase: &empty_passphrase(),
+            wallet_name: "Legacy ETH Wallet".to_string(),
+            biometric_type: AuthMethod::None,
+            ftokens: vec![],
+        })
+        .await
+        .unwrap();
+
+        // 1. Simulate pre-Monero wallet on disk: raw binary entropy (non-UTF8 byte 0xff at index 0)
+        //    plus legacy `derivation_type = 3` (`DerivationType::AddressIndex`) and `2` (`AccountChange`).
+        let wallet0 = bg.get_wallet_by_index(0).unwrap();
+        let mut legacy_data = wallet0.get_wallet_data().unwrap();
+        let WalletTypes::SecretPhrase((entropy_key, _)) = legacy_data.wallet_type else {
+            panic!("expected SecretPhrase");
+        };
+        let device_salt = session::device::get_device_signature();
+        let wallet_argon = argon2::derive_key(
+            password.expose_secret().as_bytes(),
+            &device_salt,
+            &legacy_data.settings.argon_params.into_config(),
+        )
+        .unwrap();
+        let wallet_kc = KeyChain::from_seed(&wallet_argon).unwrap();
+        // Force entropy whose first byte is invalid UTF-8 (0xff -> 16-byte valid BIP39 entropy).
+        let raw_entropy = vec![0xffu8; 16];
+        let expected_phrase = Mnemonic::from_entropy(&EN_WORDS, &raw_entropy)
+            .unwrap()
+            .to_phrase();
+        let cipher_raw_entropy = wallet_kc
+            .encrypt(raw_entropy, &legacy_data.settings.cipher_orders)
+            .unwrap();
+        bg.storage()
+            .set(&usize::to_le_bytes(entropy_key), &cipher_raw_entropy)
+            .unwrap();
+
+        legacy_data.derivation_type = 3;
+        bg.storage()
+            .set_versioned(&wallet0.wallet_address, &legacy_data)
+            .unwrap();
+
+        // Add Monero provider, then unlock: previously failed with
+        // `Invalid UTF-8 seed: invalid utf-8 sequence of 1 bytes from index 0`.
+        bg.add_provider(xmr_conf.clone()).unwrap();
+        let unlocked_seed = bg
+            .unlock_wallet_with_password(&password, None, 0)
+            .await
+            .unwrap();
+        let healed_data = bg.get_wallet_by_index(0).unwrap().get_wallet_data().unwrap();
+        assert_eq!(healed_data.derivation_type, 0);
+        assert!(healed_data.slip44_accounts.contains_key(&slip44::MONERO));
+        assert_eq!(
+            bg.get_wallet_by_index(0)
+                .unwrap()
+                .reveal_phrase_string(&unlocked_seed)
+                .unwrap()
+                .expose_secret(),
+            expected_phrase.expose_secret()
+        );
+
+        // 2. Simulate legacy `.zp` keystore backup with `derivation_type = 3` (and `2`).
+        let valid_backup = bg.get_keystore(0, &password).await.unwrap();
+        let backup_argon = argon2::derive_key(
+            password.expose_secret().as_bytes(),
+            b"",
+            &ARGON2_DEFAULT_CONFIG,
+        )
+        .unwrap();
+        let mut legacy_ks = KeyStore::from_backup(valid_backup, &backup_argon).unwrap();
+        legacy_ks.wallet_data.derivation_type = 3;
+        // Strip MONERO accounts from the backup to match a pre-Monero `.zp` file.
+        legacy_ks.wallet_data.slip44_accounts.remove(&slip44::MONERO);
+        let ks_orders = legacy_ks.wallet_data.settings.cipher_orders.clone();
+        let ks_plain = codec::serialize(&legacy_ks).unwrap().to_bytes();
+        let ks_cipher = KeyChain::from_seed(&backup_argon)
+            .unwrap()
+            .encrypt(ks_plain, &ks_orders)
+            .unwrap();
+        let ks_order_bytes: Vec<u8> = ks_orders.iter().map(|c| c.code()).collect();
+        let mut legacy_zp = Vec::new();
+        legacy_zp.extend_from_slice(SIGNATURE);
+        legacy_zp.push(1u8);
+        legacy_zp.push(ks_order_bytes.len() as u8);
+        legacy_zp.extend_from_slice(&ks_order_bytes);
+        legacy_zp.extend_from_slice(&ks_cipher);
+
+        let (mut bg2, _) = setup_test_background();
+        bg2.add_provider(eth_conf).unwrap();
+        bg2.add_provider(xmr_conf).unwrap();
+        // Previously failed with `Invalid Monero 25-word seed: invalid seed` AND left broken wallet in bg2.wallets.
+        bg2.load_keystore(legacy_zp, &password, AuthMethod::None)
+            .await
+            .unwrap();
+        assert_eq!(bg2.wallets.len(), 1);
+        let restored_seed = bg2
+            .unlock_wallet_with_password(&password, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            bg2.get_wallet_by_index(0)
+                .unwrap()
+                .reveal_phrase_string(&restored_seed)
+                .unwrap()
+                .expose_secret(),
+            expected_phrase.expose_secret()
+        );
     }
 }

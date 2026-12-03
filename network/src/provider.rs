@@ -170,9 +170,8 @@ impl NetworkProvider {
         accounts: &[&Address],
     ) -> Result<()> {
         match self.config.slip_44 {
-            slip44::ETHEREUM | slip44::ZILLIQA | slip44::TRON => {
-                self.evm_update_balances(tokens, accounts).await
-            }
+            slip44::ETHEREUM | slip44::ZILLIQA => self.evm_update_balances(tokens, accounts).await,
+            slip44::TRON => self.tron_update_balances(tokens, accounts).await,
             slip44::SOLANA => self.solana_update_balances(tokens, accounts).await,
             _ => Err(NetworkErrors::RPCError(format!(
                 "Unsupported network: {}",
@@ -183,9 +182,8 @@ impl NetworkProvider {
 
     pub async fn ftoken_meta(&self, contract: Address, accounts: &[&Address]) -> Result<FToken> {
         match self.config.slip_44 {
-            slip44::ETHEREUM | slip44::ZILLIQA | slip44::TRON => {
-                self.evm_ftoken_meta(contract, accounts).await
-            }
+            slip44::ETHEREUM | slip44::ZILLIQA => self.evm_ftoken_meta(contract, accounts).await,
+            slip44::TRON => self.tron_ftoken_meta(contract, accounts).await,
             slip44::BITCOIN => Err(NetworkErrors::RPCError(
                 "Bitcoin does not support tokens".to_string(),
             )),
