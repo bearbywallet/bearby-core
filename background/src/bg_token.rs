@@ -409,10 +409,13 @@ impl TokensManagement for Background {
         let selected_account = data.get_selected_account()?;
         let balance_key = selected_account.addr.to_hash();
 
-        let matching_tokens: Vec<&mut FToken> = ftokens
+        let mut matching_tokens: Vec<&mut FToken> = ftokens
             .iter_mut()
             .filter(|token| token.chain_hash == data.chain_hash)
             .collect();
+        for tok in &mut matching_tokens {
+            tok.balances.remove(&balance_key);
+        }
 
         if provider.config.slip_44 == BITCOIN {
             match w.get_btc_addresses(data.selected_account, data.chain_hash) {
@@ -1712,5 +1715,126 @@ mod tests_background_tokens {
 
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].status, TransactionStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn test_sync_ftokens_balances_partial_revert_persists_healthy_tokens() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch_mock = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(
+                r#"[
+                    {"jsonrpc":"2.0","id":1,"result":"0xde0b6b3a7640000"},
+                    {"jsonrpc":"2.0","id":2,"error":{"code":3,"message":"execution reverted"}},
+                    {"jsonrpc":"2.0","id":3,"result":"0x0000000000000000000000000000000000000000000000000000000005f5e100"}
+                ]"#,
+            )
+            .create_async()
+            .await;
+
+        let (mut bg, _dir) = setup_test_background();
+        let mut net_conf = gen_anvil_net_conf();
+        net_conf.rpc = vec![server.url()];
+        let chain_hash = net_conf.hash();
+        net_conf.ftokens = vec![FToken {
+            name: "Ethereum".to_string(),
+            symbol: "ETH".to_string(),
+            decimals: 18,
+            addr: Address::Secp256k1Keccak256([0u8; 20]),
+            logo: None,
+            balances: HashMap::new(),
+            default: true,
+            native: true,
+            chain_hash,
+            rate: 0.0,
+        }];
+        bg.add_provider(net_conf.clone()).unwrap();
+
+        let password = SecretString::new(TEST_PASSWORD.into());
+        let words = SecretString::from(ANVIL_MNEMONIC);
+        let accounts = [(0, "Account 0".to_string())];
+        let usdt_addr =
+            Address::from_eth_address("0xdAC17F958D2ee523a2206206994597C13D831ec7").unwrap();
+        let wbtc_addr =
+            Address::from_eth_address("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599").unwrap();
+
+        let extra_tokens = vec![
+            FToken {
+                name: "Tether USD".to_string(),
+                symbol: "USDT".to_string(),
+                decimals: 6,
+                addr: usdt_addr.clone(),
+                logo: None,
+                balances: HashMap::new(),
+                default: false,
+                native: false,
+                chain_hash,
+                rate: 0.0,
+            },
+            FToken {
+                name: "Wrapped BTC".to_string(),
+                symbol: "WBTC".to_string(),
+                decimals: 8,
+                addr: wbtc_addr.clone(),
+                logo: None,
+                balances: HashMap::new(),
+                default: false,
+                native: false,
+                chain_hash,
+                rate: 0.0,
+            },
+        ];
+
+        bg.add_bip39_wallet(BackgroundBip39Params {
+            password: &password,
+            mnemonic_check: true,
+            chain_hash,
+            mnemonic_str: &words,
+            accounts: &accounts,
+            wallet_settings: Default::default(),
+            passphrase: &empty_passphrase(),
+            wallet_name: "Partial Revert Wallet".to_string(),
+            biometric_type: Default::default(),
+            ftokens: extra_tokens,
+        })
+        .await
+        .unwrap();
+
+        let wallet = bg.get_wallet_by_index(0).unwrap();
+        let acc_hash = wallet
+            .get_wallet_data()
+            .unwrap()
+            .get_selected_account()
+            .unwrap()
+            .addr
+            .to_hash();
+
+        // Pre-seed USDT with an existing stored balance to verify failed sync preserves it.
+        wallet
+            .update_ftokens(|tokens| {
+                if let Some(usdt) = tokens.iter_mut().find(|t| t.addr == usdt_addr) {
+                    usdt.balances.insert(acc_hash, U256::from(777_000u64));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        bg.sync_ftokens_balances(0).await.unwrap();
+
+        let stored = wallet.get_ftokens().unwrap();
+        let eth = stored.iter().find(|t| t.native).unwrap();
+        let usdt = stored.iter().find(|t| t.addr == usdt_addr).unwrap();
+        let wbtc = stored.iter().find(|t| t.addr == wbtc_addr).unwrap();
+
+        assert_eq!(
+            eth.balances.get(&acc_hash),
+            Some(&U256::from(1_000_000_000_000_000_000u64))
+        );
+        assert_eq!(usdt.balances.get(&acc_hash), Some(&U256::from(777_000u64)));
+        assert_eq!(
+            wbtc.balances.get(&acc_hash),
+            Some(&U256::from(100_000_000u64))
+        );
     }
 }

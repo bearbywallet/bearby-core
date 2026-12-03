@@ -782,30 +782,33 @@ impl TronOperations for NetworkProvider {
         }
 
         let mut fetched: Vec<(usize, usize, U256)> = Vec::new();
-        let mut native_http_err: Option<NetworkErrors> = None;
+        let mut first_err: Option<NetworkErrors> = None;
 
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok(Ok(item)) => fetched.push(item),
                 Ok(Err(e)) => {
-                    native_http_err = Some(e);
-                    join_set.abort_all();
-                    break;
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
                 Err(e) => {
-                    native_http_err = Some(NetworkErrors::RPCError(e.to_string()));
-                    join_set.abort_all();
-                    break;
+                    if first_err.is_none() {
+                        first_err = Some(NetworkErrors::RPCError(e.to_string()));
+                    }
                 }
             }
         }
 
-        if let Some(http_err) = native_http_err {
-            // Fall back to `/jsonrpc` if the user configured a JSON-RPC-only endpoint.
-            if self.evm_update_balances(tokens, accounts).await.is_ok() {
-                return Ok(());
+        if fetched.is_empty() {
+            if let Some(http_err) = first_err {
+                // Fall back to `/jsonrpc` if all native HTTP calls failed (e.g. JSON-RPC-only node).
+                if self.evm_update_balances(tokens, accounts).await.is_ok() {
+                    return Ok(());
+                }
+                return Err(http_err);
             }
-            return Err(http_err);
+            return Ok(());
         }
 
         for (token_idx, acc_hash, bal) in fetched {
@@ -1180,6 +1183,93 @@ mod tests {
         assert_eq!(
             usdt.balances.get(&account.to_hash()),
             Some(&U256::from(100_000_000u64))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tron_update_balances_partial_trc20_revert_updates_other_tokens() {
+        let mut node = mockito::Server::new_async().await;
+        let broken_contract =
+            Address::from_tron_address("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t").unwrap();
+        let healthy_contract =
+            Address::from_tron_address("TNuoKL1ni8aoshfFL1ASca1Gou9RXwAzfn").unwrap();
+        let broken_hex = alloy::hex::encode(broken_contract.to_tron_bytes());
+        let healthy_hex = alloy::hex::encode(healthy_contract.to_tron_bytes());
+
+        let _acc_mock = node
+            .mock("POST", "/wallet/getaccount")
+            .with_status(200)
+            .with_body(r#"{"address":"T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb","balance":25000000}"#)
+            .create_async()
+            .await;
+        let _broken_mock = node
+            .mock("POST", "/wallet/triggerconstantcontract")
+            .match_body(mockito::Matcher::Regex(broken_hex))
+            .with_status(200)
+            .with_body(r#"{"result":{"code":"REVERT","message":"524556455254206f70636f6465206578656375746564"}}"#)
+            .create_async()
+            .await;
+        let _healthy_mock = node
+            .mock("POST", "/wallet/triggerconstantcontract")
+            .match_body(mockito::Matcher::Regex(healthy_hex))
+            .with_status(200)
+            .with_body(r#"{"result":{"result":true},"constant_result":["0000000000000000000000000000000000000000000000000000000002faf080"]}"#)
+            .create_async()
+            .await;
+
+        let mut conf = gen_tron_testnet_conf();
+        conf.rpc = vec![node.url()];
+        let provider = NetworkProvider::new(conf.clone());
+
+        let account = Address::from_tron_address(test_data::tron_addresses::ADDR_0).unwrap();
+        let acc_hash = account.to_hash();
+        let mut trx = FToken {
+            name: "Tron".to_string(),
+            symbol: "TRX".to_string(),
+            decimals: 6,
+            addr: Address::from_tron_address("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb").unwrap(),
+            logo: None,
+            balances: HashMap::new(),
+            default: true,
+            native: true,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+        let mut broken = FToken {
+            name: "Broken".to_string(),
+            symbol: "BRK".to_string(),
+            decimals: 6,
+            addr: broken_contract,
+            logo: None,
+            balances: HashMap::from([(acc_hash, U256::from(123u64))]),
+            default: false,
+            native: false,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+        let mut healthy = FToken {
+            name: "Healthy".to_string(),
+            symbol: "HLT".to_string(),
+            decimals: 6,
+            addr: healthy_contract,
+            logo: None,
+            balances: HashMap::new(),
+            default: false,
+            native: false,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+
+        provider
+            .update_balances(vec![&mut trx, &mut broken, &mut healthy], &[&account])
+            .await
+            .unwrap();
+
+        assert_eq!(trx.balances.get(&acc_hash), Some(&U256::from(25_000_000u64)));
+        assert_eq!(broken.balances.get(&acc_hash), Some(&U256::from(123u64)));
+        assert_eq!(
+            healthy.balances.get(&acc_hash),
+            Some(&U256::from(50_000_000u64))
         );
     }
 }

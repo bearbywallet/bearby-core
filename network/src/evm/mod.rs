@@ -346,22 +346,47 @@ impl EvmOperations for NetworkProvider {
             .await
             .map_err(NetworkErrors::Request)?;
 
+        let mut succeeded = 0usize;
+        let mut first_error: Option<TokenError> = None;
+
         for ((token_idx, account), response) in request_mapping.iter().zip(responses.iter()) {
             match tokens[*token_idx].addr {
                 Address::Secp256k1Sha256(_) => {
+                    if let Some(err) = &response.error {
+                        if first_error.is_none() {
+                            first_error = Some(TokenError::NetworkError(err.to_string()));
+                        }
+                        continue;
+                    }
                     let balance =
                         process_zil_balance_response(response, account, tokens[*token_idx].native);
                     tokens[*token_idx]
                         .balances
                         .insert(account.to_hash(), U256::from(balance));
+                    succeeded += 1;
                 }
                 Address::Secp256k1Keccak256(_) | Address::Secp256k1Tron(_) => {
-                    let balance = process_eth_balance_response(response)?;
-                    tokens[*token_idx]
-                        .balances
-                        .insert(account.to_hash(), balance);
+                    match process_eth_balance_response(response) {
+                        Ok(balance) => {
+                            tokens[*token_idx]
+                                .balances
+                                .insert(account.to_hash(), balance);
+                            succeeded += 1;
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
                 }
                 _ => {}
+            }
+        }
+
+        if succeeded == 0 {
+            if let Some(err) = first_error {
+                return Err(err.into());
             }
         }
 
@@ -587,5 +612,99 @@ mod tests {
         assert_eq!(tx.status, TransactionStatus::Success);
         assert!(tx.evm.is_none());
         assert!(tx.tron.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_evm_update_balances_partial_revert_updates_healthy_tokens() {
+        let mut server = mockito::Server::new_async().await;
+
+        let _batch_mock = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(
+                r#"[
+                    {"jsonrpc":"2.0","id":1,"result":"0x1bc16d674ec80000"},
+                    {"jsonrpc":"2.0","id":2,"error":{"code":3,"message":"execution reverted"}},
+                    {"jsonrpc":"2.0","id":3,"result":"0x0000000000000000000000000000000000000000000000000000000002faf080"}
+                ]"#,
+            )
+            .create_async()
+            .await;
+
+        let mut conf = test_data::gen_eth_mainnet_conf();
+        conf.rpc = vec![server.url()];
+        let provider = NetworkProvider::new(conf.clone());
+
+        let account =
+            Address::from_eth_address("0x2d09c57cB8EAf970dEEaf30546ec4dc3781c63cf").unwrap();
+        let acc_hash = account.to_hash();
+
+        let mut eth = FToken {
+            name: "Ethereum".to_string(),
+            symbol: "ETH".to_string(),
+            decimals: 18,
+            addr: Address::Secp256k1Keccak256([0u8; 20]),
+            logo: None,
+            balances: HashMap::new(),
+            default: true,
+            native: true,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+        let mut usdt = FToken {
+            name: "Tether USD".to_string(),
+            symbol: "USDT".to_string(),
+            decimals: 6,
+            addr: Address::from_eth_address("0xdAC17F958D2ee523a2206206994597C13D831ec7").unwrap(),
+            logo: None,
+            balances: HashMap::from([(acc_hash, U256::from(999u64))]),
+            default: false,
+            native: false,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+        let mut wbtc = FToken {
+            name: "Wrapped BTC".to_string(),
+            symbol: "WBTC".to_string(),
+            decimals: 8,
+            addr: Address::from_eth_address("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599").unwrap(),
+            logo: None,
+            balances: HashMap::new(),
+            default: false,
+            native: false,
+            chain_hash: conf.hash(),
+            rate: 0.0,
+        };
+
+        provider
+            .update_balances(vec![&mut eth, &mut usdt, &mut wbtc], &[&account])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            eth.balances.get(&acc_hash),
+            Some(&U256::from(2_000_000_000_000_000_000u64))
+        );
+        assert_eq!(usdt.balances.get(&acc_hash), Some(&U256::from(999u64)));
+        assert_eq!(wbtc.balances.get(&acc_hash), Some(&U256::from(50_000_000u64)));
+
+        // When every single request fails, update_balances must still return Err.
+        let _all_fail_mock = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(
+                r#"[
+                    {"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit exceeded"}},
+                    {"jsonrpc":"2.0","id":2,"error":{"code":-32005,"message":"limit exceeded"}},
+                    {"jsonrpc":"2.0","id":3,"error":{"code":-32005,"message":"limit exceeded"}}
+                ]"#,
+            )
+            .create_async()
+            .await;
+
+        assert!(provider
+            .update_balances(vec![&mut eth, &mut usdt, &mut wbtc], &[&account])
+            .await
+            .is_err());
     }
 }

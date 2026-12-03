@@ -351,6 +351,9 @@ impl SolanaOperations for NetworkProvider {
         accounts: &[&Address],
     ) -> Result<()> {
         let provider: RpcProvider<ChainConfig> = RpcProvider::new(&self.config);
+        let mut attempted_any = false;
+        let mut succeeded_any = false;
+        let mut first_error: Option<NetworkErrors> = None;
 
         for token in tokens.iter_mut() {
             let mut payloads: Vec<Value> = Vec::new();
@@ -377,25 +380,44 @@ impl SolanaOperations for NetworkProvider {
             if payloads.is_empty() {
                 continue;
             }
+            attempted_any = true;
 
             // One batch per token — all payloads use the same RPC method, which
             // avoids the "too many requests for a specific RPC call" rate limit
             // that Solana nodes enforce per method within a batch.
-            let responses: Vec<ResultRes<Value>> = provider
-                .req(json!(payloads))
-                .await
-                .map_err(NetworkErrors::Request)?;
+            let responses: Vec<ResultRes<Value>> = match provider.req(json!(payloads)).await {
+                Ok(res) => res,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(NetworkErrors::Request(err));
+                    }
+                    continue;
+                }
+            };
 
             for (i, acc_idx) in acc_indices.iter().enumerate() {
-                if responses[i].result.is_none() {
+                let Some(resp) = responses.get(i) else {
+                    continue;
+                };
+                if resp.result.is_none() {
+                    if first_error.is_none() {
+                        first_error = Some(NetworkErrors::RPCError(solana_err_msg(&resp.error)));
+                    }
                     continue; // RPC error — preserve stored balance
                 }
                 let balance = if token.native {
-                    parse_native_balance(&responses[i])
+                    parse_native_balance(resp)
                 } else {
-                    parse_spl_balance(&responses[i])
+                    parse_spl_balance(resp)
                 };
                 token.balances.insert(*acc_idx, balance);
+                succeeded_any = true;
+            }
+        }
+
+        if attempted_any && !succeeded_any {
+            if let Some(err) = first_error {
+                return Err(err);
             }
         }
 
